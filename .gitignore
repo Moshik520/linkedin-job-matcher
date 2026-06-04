@@ -1,0 +1,13 @@
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Backups / logs
+*.bak
+*.log
+
+# Node (in case mcp-server/ pulls deps later)
+node_modules/

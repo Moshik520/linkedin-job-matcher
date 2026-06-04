@@ -1,0 +1,461 @@
+/* ============================================================
+   Unified scan-log panel (right side) — replaces the legacy #ljm-badge
+   (left, single-job detail) and #ljm-rejected-log (right, rejections only).
+   Lists every scanned job with verdict, reasoning, and action buttons.
+   ============================================================ */
+#ljm-scan-log {
+  position: fixed;
+  top: 90px;
+  right: 20px;
+  left: auto;
+  width: 360px;
+  max-height: calc(100vh - 120px);
+  background: white;
+  border: 2px solid #0a66c2;
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.2);
+  z-index: 2147483645;
+  direction: rtl;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12px;
+  color: #1d1d1d;
+  display: flex;
+  flex-direction: column;
+  transition: max-height 0.18s ease;
+}
+
+#ljm-scan-log[data-collapsed="1"] {
+  max-height: 44px;
+  overflow: hidden;
+}
+#ljm-scan-log[data-collapsed="1"] .ljm-sl-list { display: none; }
+
+#ljm-scan-log .ljm-sl-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #e8f0fc;
+  border-bottom: 1px solid #b6d4f5;
+  border-radius: 8px 8px 0 0;
+}
+
+#ljm-scan-log .ljm-sl-title {
+  font-weight: 700;
+  color: #0a66c2;
+  flex: 1;
+  font-size: 13px;
+}
+
+/* Tabs strip — switch between "scans" (live list) and "summaries" (deep-scan reports) */
+#ljm-scan-log .ljm-sl-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 8px;
+  background: #f3f6f8;
+  border-bottom: 1px solid #d0dae5;
+}
+#ljm-scan-log .ljm-sl-tab {
+  background: transparent;
+  border: none;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #555;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: inherit;
+}
+#ljm-scan-log .ljm-sl-tab:hover { color: #0a66c2; }
+#ljm-scan-log .ljm-sl-tab.active {
+  color: #0a66c2;
+  border-bottom-color: #0a66c2;
+  background: white;
+}
+#ljm-scan-log .ljm-sl-tab-count {
+  background: #d0dae5;
+  color: #555;
+  border-radius: 8px;
+  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 700;
+}
+#ljm-scan-log .ljm-sl-tab.active .ljm-sl-tab-count {
+  background: #0a66c2;
+  color: white;
+}
+
+/* Summary cards (the "summaries" tab) — each summarises one deep-scan run */
+#ljm-scan-log .ljm-sl-summary-item {
+  padding: 10px 12px;
+  border-radius: 6px;
+  margin-bottom: 8px;
+  background: #f8fafc;
+  border: 1px solid #d0dae5;
+  border-inline-start: 4px solid #0a66c2;
+}
+#ljm-scan-log .ljm-sl-summary-item:last-child { margin-bottom: 0; }
+#ljm-scan-log .ljm-sl-summary-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: #555;
+  font-weight: 600;
+}
+#ljm-scan-log .ljm-sl-summary-when {
+  color: #1d1d1d;
+}
+#ljm-scan-log .ljm-sl-summary-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+#ljm-scan-log .ljm-sl-stat {
+  color: #333;
+}
+#ljm-scan-log .ljm-sl-stat strong {
+  color: #1d1d1d;
+  font-weight: 700;
+}
+#ljm-scan-log .ljm-stat-new strong { color: #0a66c2; }
+#ljm-scan-log .ljm-stat-skipped strong { color: #6b7280; }
+#ljm-scan-log .ljm-stat-match strong { color: #166534; }
+#ljm-scan-log .ljm-stat-maybe strong { color: #b7791f; }
+#ljm-scan-log .ljm-stat-no-match strong { color: #c53030; }
+#ljm-scan-log .ljm-stat-error strong { color: #c53030; }
+
+#ljm-scan-log .ljm-sl-toggle,
+#ljm-scan-log .ljm-sl-clear,
+#ljm-scan-log .ljm-sl-close {
+  background: transparent;
+  border: none;
+  color: #555;
+  font-size: 14px;
+  cursor: pointer;
+  padding: 2px 6px;
+  line-height: 1;
+}
+#ljm-scan-log .ljm-sl-toggle:hover,
+#ljm-scan-log .ljm-sl-clear:hover { color: #0a66c2; }
+#ljm-scan-log .ljm-sl-close:hover { color: #000; }
+#ljm-scan-log .ljm-sl-close { font-size: 18px; font-weight: bold; }
+#ljm-scan-log .ljm-sl-toggle { font-size: 11px; font-weight: bold; }
+
+#ljm-scan-log .ljm-sl-list {
+  overflow-y: auto;
+  flex: 1;
+  padding: 6px;
+  min-height: 60px;
+}
+
+#ljm-scan-log .ljm-sl-item {
+  padding: 8px 10px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  background: white;
+  border: 1px solid #e0e6eb;
+  border-inline-start: 4px solid #999;
+}
+#ljm-scan-log .ljm-sl-item:last-child { margin-bottom: 0; }
+
+#ljm-scan-log .ljm-sl-item.ljm-sl-loading {
+  border-inline-start-color: #d97706;
+  background: #fffbeb;
+}
+#ljm-scan-log .ljm-sl-item.ljm-sl-match {
+  border-inline-start-color: #1f9d55;
+  background: #f0fdf4;
+}
+#ljm-scan-log .ljm-sl-item.ljm-sl-maybe {
+  border-inline-start-color: #d69e2e;
+  background: #fffbeb;
+}
+#ljm-scan-log .ljm-sl-item.ljm-sl-no-match {
+  border-inline-start-color: #c53030;
+  background: #fef2f2;
+}
+#ljm-scan-log .ljm-sl-item.ljm-sl-blocked {
+  border-inline-start-color: #6b7280;
+  background: #f3f4f6;
+}
+#ljm-scan-log .ljm-sl-item.ljm-sl-error {
+  border-inline-start-color: #c53030;
+  background: #fef2f2;
+}
+
+#ljm-scan-log .ljm-sl-row1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+#ljm-scan-log .ljm-sl-verdict {
+  font-weight: 700;
+  font-size: 12px;
+  flex: 1;
+}
+#ljm-scan-log .ljm-sl-loading   .ljm-sl-verdict { color: #92400e; }
+#ljm-scan-log .ljm-sl-match     .ljm-sl-verdict { color: #166534; }
+#ljm-scan-log .ljm-sl-maybe     .ljm-sl-verdict { color: #b7791f; }
+#ljm-scan-log .ljm-sl-no-match  .ljm-sl-verdict { color: #c53030; }
+#ljm-scan-log .ljm-sl-blocked   .ljm-sl-verdict { color: #6b7280; }
+#ljm-scan-log .ljm-sl-error     .ljm-sl-verdict { color: #c53030; }
+
+#ljm-scan-log .ljm-sl-score,
+#ljm-scan-log .ljm-sl-elapsed {
+  font-size: 11px;
+  color: #555;
+  font-weight: 600;
+}
+
+#ljm-scan-log .ljm-sl-item-remove {
+  background: transparent;
+  border: none;
+  color: #999;
+  font-size: 14px;
+  cursor: pointer;
+  padding: 0 4px;
+  line-height: 1;
+  font-weight: bold;
+}
+#ljm-scan-log .ljm-sl-item-remove:hover { color: #c53030; }
+
+#ljm-scan-log .ljm-sl-row2 {
+  font-weight: 600;
+  color: #1d1d1d;
+  font-size: 12px;
+  line-height: 1.4;
+  margin-bottom: 3px;
+}
+
+#ljm-scan-log .ljm-sl-reason {
+  color: #555;
+  font-size: 11px;
+  line-height: 1.5;
+  font-style: italic;
+  margin-bottom: 4px;
+  white-space: pre-wrap; /* preserve \n breaks in multi-line score breakdowns */
+}
+
+#ljm-scan-log .ljm-sl-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+#ljm-scan-log .ljm-sl-save,
+#ljm-scan-log .ljm-sl-block,
+#ljm-scan-log .ljm-sl-unblock {
+  border: none;
+  padding: 4px 10px;
+  border-radius: 14px;
+  font-size: 11px;
+  cursor: pointer;
+  font-weight: 600;
+  font-family: inherit;
+}
+#ljm-scan-log .ljm-sl-save { background: #0a66c2; color: white; }
+#ljm-scan-log .ljm-sl-save:hover { background: #084d92; }
+#ljm-scan-log .ljm-sl-block {
+  background: transparent;
+  color: #c53030;
+  border: 1px solid #c53030;
+  padding: 3px 9px;
+}
+#ljm-scan-log .ljm-sl-block:hover { background: #fef2f2; }
+#ljm-scan-log .ljm-sl-unblock {
+  background: #6b7280;
+  color: white;
+}
+#ljm-scan-log .ljm-sl-unblock:hover { background: #4b5563; }
+#ljm-scan-log .ljm-sl-status {
+  font-size: 11px;
+  color: #1f9d55;
+  font-weight: 600;
+}
+
+#ljm-scan-log .ljm-sl-spinner-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#ljm-scan-log .ljm-ai-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid #d97706;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: ljm-spin 0.7s linear infinite;
+  display: inline-block;
+}
+@keyframes ljm-spin { to { transform: rotate(360deg); } }
+
+/* ============================================================
+   Dev-card highlighting + one-click "Add contact"
+   ============================================================ */
+
+.ljm-dev-card {
+  outline: 2px solid #1f9d55 !important;
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.ljm-dev-card::before {
+  content: "💻 dev";
+  position: absolute;
+  top: 6px;
+  inset-inline-end: 6px;
+  background: #1f9d55;
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 10px;
+  z-index: 2;
+  pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+}
+
+.ljm-add-contact-btn {
+  position: absolute;
+  bottom: 8px;
+  inset-inline-end: 8px;
+  background: #0a66c2;
+  color: white;
+  border: none;
+  border-radius: 16px;
+  padding: 4px 14px;
+  font-size: 12px;
+  cursor: pointer;
+  font-weight: 600;
+  z-index: 3;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.18);
+}
+
+.ljm-add-contact-btn:hover { background: #084d92; }
+
+.ljm-add-contact-btn[data-saved="1"] {
+  background: #1f9d55;
+  cursor: default;
+}
+.ljm-add-contact-btn[data-saved="1"]:hover { background: #1f9d55; }
+
+.ljm-company-picker {
+  position: absolute;
+  background: white;
+  border: 1px solid #e0e6eb;
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.18);
+  padding: 4px 0;
+  z-index: 2147483647;
+  min-width: 180px;
+  max-width: 300px;
+  max-height: 260px;
+  overflow-y: auto;
+  direction: rtl;
+  text-align: right;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12px;
+  color: #1d1d1d;
+}
+
+.ljm-company-picker .ljm-picker-item {
+  display: block;
+  width: 100%;
+  background: transparent;
+  border: none;
+  text-align: right;
+  padding: 7px 14px;
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  color: inherit;
+}
+
+.ljm-company-picker .ljm-picker-item:hover {
+  background: #f3f6f8;
+}
+
+.ljm-company-picker .ljm-picker-empty {
+  padding: 12px 14px;
+  color: #888;
+  font-style: italic;
+}
+
+/* ============================================================
+   Bulk job-list scan: per-card verdict badges + card outlines
+   ============================================================ */
+
+.ljm-job-card.ljm-job-match {
+  outline: 2px solid #1f9d55 !important;
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+.ljm-job-card.ljm-job-maybe {
+  outline: 2px solid #d69e2e !important;
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+.ljm-job-card.ljm-job-no-match {
+  outline: 1px dashed #c53030 !important;
+  outline-offset: -2px;
+  opacity: 0.55;
+}
+
+.ljm-job-verdict-badge {
+  position: absolute;
+  top: 6px;
+  inset-inline-end: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 10px;
+  z-index: 2;
+  pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  color: white;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.15);
+}
+.ljm-job-verdict-badge.ljm-match    { background: #1f9d55; }
+.ljm-job-verdict-badge.ljm-maybe    { background: #d69e2e; }
+.ljm-job-verdict-badge.ljm-no-match { background: #c53030; }
+
+/* ============================================================
+   Deep-scan button — sits inside the floating scan-log panel's header.
+   The .ljm-deep-scan-btn-inline modifier keeps it compact (single-line, small
+   padding) so it fits next to the title bar. The legacy fixed-position styling
+   is kept as a fallback for any code path that creates the button outside the
+   panel (unlikely now).
+   ============================================================ */
+.ljm-deep-scan-btn {
+  background: #0a66c2;
+  color: white;
+  border: none;
+  border-radius: 12px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  direction: rtl;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  transition: background 0.12s;
+  white-space: nowrap;
+}
+.ljm-deep-scan-btn:hover { background: #084d92; }
+
+/* When inside the panel header, sit right after the toggle (no extra spacing tricks). */
+#ljm-scan-log .ljm-deep-scan-btn-inline {
+  margin-inline-start: 4px;
+}
+
+/* Legacy #ljm-rejected-log styles removed — replaced by unified #ljm-scan-log above. */

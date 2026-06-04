@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "LinkedIn Junior Dev Job Matcher",
+  "version": "0.1.0",
+  "description": "Highlights LinkedIn jobs that fit a junior software developer profile (up to ~1 year experience).",
+  "permissions": ["storage", "activeTab", "tabs"],
+  "host_permissions": [
+    "https://*.linkedin.com/*",
+    "https://*.theworker.co.il/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.linkedin.com/*"],
+      "js": ["agent.js", "content.js"],
+      "css": ["content.css"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://*.theworker.co.il/*"],
+      "js": ["agent.js", "content.js"],
+      "all_frames": false,
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Job Matcher"
+  }
+}

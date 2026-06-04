@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <title>Job Matcher</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>משרות שמורות</h1>
+    <div class="actions">
+      <button id="refresh-notifications-btn" class="primary" title="סורק את עמוד החיבורים של LinkedIn ברקע: מסמן בטבלה אנשי קשר שאישרו חיבור, ומוסיף אותם להתראות. לא שולח בועות לטלגרם.">🔔 רענן</button>
+      <button id="refresh-all-contacts-btn" class="secondary" title="פותח את עמוד החיבורים של LinkedIn ברקע ומסמן את כל אנשי הקשר שאישרו חיבור בכל החברות + שולח בועת הצעה לטלגרם">🔄 רענן + טלגרם</button>
+      <button id="export-btn" title="ייצוא ל-CSV">ייצוא CSV</button>
+      <button id="clear-blocks-btn" class="secondary" title="הסר את כל החסימות">נקה חסימות</button>
+      <button id="clear-btn" class="danger" title="מחק הכל">נקה הכל</button>
+    </div>
+  </header>
+
+  <details id="ai-settings" class="ai-settings">
+    <summary>⚙️ הגדרות AI</summary>
+    <div class="ai-settings-body">
+      <label>
+        Anthropic API key
+        <input id="ai-api-key" type="password" placeholder="sk-ant-..." autocomplete="off">
+      </label>
+      <label>
+        מודל
+        <select id="ai-model">
+          <option value="claude-haiku-4-5">Haiku 4.5 (הזול ביותר)</option>
+          <option value="claude-sonnet-4-5">Sonnet 4.5 (איכותי יותר)</option>
+        </select>
+      </label>
+      <label>
+        פרופיל אישי (להתאמה)
+        <textarea id="ai-user-profile" rows="3" placeholder="לדוגמה: סטודנט שנה ג' למדעי המחשב, ניסיון: שנה ב-Python, Node.js, AWS. מחפש משרת ג'וניור backend."></textarea>
+      </label>
+      <label>
+        מוסד אקדמי (לבונוס alumni בדירוג חיבורים)
+        <input id="ai-user-school" type="text" placeholder="לדוגמה: Technion / Tel Aviv University / Ben-Gurion" autocomplete="off">
+      </label>
+      <div class="ai-settings-actions">
+        <button id="ai-settings-save">שמור הגדרות</button>
+        <span id="ai-settings-status" class="ai-status"></span>
+      </div>
+    </div>
+  </details>
+
+  <details id="telegram-settings" class="ai-settings telegram-settings">
+    <summary>📱 הגדרות Telegram (פוש לנייד) <span id="tg-status-pill" class="q-status-pill" hidden>● פעיל</span></summary>
+    <div class="ai-settings-body">
+      <p class="tg-intro">
+        קבל הודעה לנייד עם הצעה לתגובה אוטומטית כאשר מישהו מחזיר לך חיבור בלינקדאין.
+        <br>
+        <strong>הגדרה חד-פעמית:</strong>
+        1) פתח טלגרם → חפש <code>@BotFather</code> → שלח <code>/newbot</code> ועקוב אחר ההוראות. העתק את הטוקן.
+        2) חפש את הבוט שלך וכתוב לו "היי" (כל הודעה תספיק).
+        3) הדבק את הטוקן כאן ולחץ "🔍 גלה chat_id".
+      </p>
+      <label>
+        Telegram Bot Token
+        <input id="tg-bot-token" type="password" placeholder="123456789:ABC-DEF..." autocomplete="off">
+      </label>
+      <label>
+        Chat ID
+        <div class="tg-chat-row">
+          <input id="tg-chat-id" type="text" placeholder="(לחץ 'גלה chat_id' אחרי שכתבת לבוט)" autocomplete="off">
+          <button id="tg-discover-chat" type="button" title="קורא getUpdates ושולף את ה-chat_id של ההודעה האחרונה שלך לבוט">🔍 גלה chat_id</button>
+        </div>
+      </label>
+      <label class="tg-enable-row">
+        <input id="tg-enabled" type="checkbox">
+        הפעל פוש לנייד כאשר מישהו מחזיר חיבור
+      </label>
+      <label class="tg-enable-row" title="כאשר מסומן — הלשוניות שנפתחות לריענון לא נסגרות בסוף, וקופצות לחזית כך שתוכל לפתוח DevTools (F12) ולראות את הקונסול. השאר כבוי בשימוש רגיל.">
+        <input id="tg-debug-keep-tab" type="checkbox">
+        🐛 דיבאג: השאר לשונית רענון פתוחה
+      </label>
+      <div class="ai-settings-actions">
+        <button id="tg-settings-save">שמור הגדרות</button>
+        <button id="tg-send-test" class="secondary" type="button">✅ שלח הודעת בדיקה</button>
+        <button id="tg-fake-connect" class="secondary" type="button" title="מריץ את הזרימה המלאה (Claude מנסח + פוש + כפתורי אישור) על איש קשר קיים — לבדיקה בלי להמתין להחזרה אמיתית">🧪 זייף החזרת חיבור</button>
+        <button id="tg-reset-bot" class="secondary" type="button" title="מנקה את כל מצב הבוט המקומי (הצעות פתוחות, תור הודעות, אינטנט פעיל) — לא מוחק טוקנים, פרופילים או טיוטות שמורות">🔄 איפוס מצב הבוט</button>
+        <span id="tg-settings-status" class="ai-status"></span>
+      </div>
+    </div>
+  </details>
+
+
+  <details id="questionnaire" class="questionnaire">
+    <summary>📋 שאלון פרופיל <span id="q-status-pill" class="q-status-pill" hidden>● ממולא</span></summary>
+    <div class="questionnaire-body">
+      <p class="q-intro">ענה על השאלון כדי לבנות פרופיל מובנה שיוזרק אוטומטית להערכות ה-AI. אפשר לערוך ידנית את הפרופיל לאחר מכן בהגדרות AI.</p>
+      <form id="questionnaire-form"></form>
+      <div class="q-actions">
+        <button type="button" id="q-save-btn">💾 שמור ועדכן פרופיל</button>
+        <button type="button" id="q-reset-btn" class="secondary">איפוס</button>
+        <span id="q-save-status" class="ai-status"></span>
+      </div>
+      <details id="q-preview-details" class="q-preview-details">
+        <summary>👁 תצוגה מקדימה של הפרופיל הנוצר</summary>
+        <pre id="q-preview" class="q-preview"></pre>
+      </details>
+    </div>
+  </details>
+
+  <details id="ai-chat" class="ai-chat">
+    <summary>💬 צ'אט עם הסוכן המסנן</summary>
+    <div class="ai-chat-body">
+      <div id="ai-chat-history" class="ai-chat-history"></div>
+      <div class="ai-chat-input-row">
+        <textarea id="ai-chat-input" rows="2" placeholder="כתוב פידבק לסוכן... (לדוגמה: 'אל תדחה משרות שדורשות 2 שנים אם זה תפקיד junior')"></textarea>
+        <button id="ai-chat-send">שלח</button>
+      </div>
+      <div class="ai-chat-meta">
+        <span id="ai-chat-rules-count">0 פידבקים שמורים</span>
+        <button id="ai-chat-clear" class="link-btn">נקה היסטוריה</button>
+      </div>
+    </div>
+  </details>
+
+  <details id="msg-chat" class="ai-chat msg-chat">
+    <summary>✉️ צ'אט על סגנון הודעות</summary>
+    <div class="ai-chat-body">
+      <div id="msg-chat-history" class="ai-chat-history"></div>
+      <div class="ai-chat-input-row">
+        <textarea id="msg-chat-input" rows="2" placeholder="פידבק על סגנון ההודעות... (לדוגמה: 'אל תכתוב מה הולך אחי, תכתוב היי בלבד' או 'תכתוב סטודנט שנה ג' במקום סטודנט לקראת סיום')"></textarea>
+        <button id="msg-chat-send">שלח</button>
+      </div>
+      <div class="ai-chat-meta">
+        <span id="msg-chat-rules-count">0 פידבקים שמורים</span>
+        <button id="msg-chat-clear" class="link-btn">נקה היסטוריה</button>
+      </div>
+    </div>
+  </details>
+
+  <div id="tabs" class="tabs">
+    <button class="tab-btn active" data-tab="matched">✓ מתאימות <span class="tab-count" id="tab-matched-count">0</span></button>
+    <button class="tab-btn" data-tab="rejected">❌ נדחו ע"י AI <span class="tab-count" id="tab-rejected-count">0</span></button>
+    <button class="tab-btn" data-tab="notifications">🔔 התראות <span class="tab-count tab-count-unseen" id="tab-notifications-count">0</span></button>
+  </div>
+
+  <div id="counter"></div>
+
+  <table id="jobs-table">
+    <thead id="jobs-thead"></thead>
+    <tbody id="jobs-tbody"></tbody>
+  </table>
+
+  <div id="empty-state" hidden>
+    אין משרות שמורות עדיין. כשהתוסף יזהה משרה מתאימה היא תיווסף לכאן אוטומטית.
+  </div>
+
+  <script src="agent.js"></script>
+  <script src="questionnaire.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,1783 @@
+/* Enforce a HARD 660px popup width — Chrome popups can be widened by long
+   inline content if neither html nor body explicitly clips overflow-x. We
+   set the cap on BOTH elements + global box-sizing. */
+html {
+  width: 660px;
+  max-width: 660px;
+  overflow-x: hidden;
+}
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  width: 660px;
+  max-width: 660px;
+  max-height: 600px;
+  margin: 0;
+  padding: 12px 14px;
+  direction: rtl;
+  text-align: right;
+  color: #1d1d1d;
+  font-size: 13px;
+  overflow-x: hidden;
+  /* Make body the explicit scroll container so we can read/write scrollTop
+     consistently across reopens. Without this, the scroller defaults to
+     <html>, which in some Chrome popup sizing edge cases reads as 0. */
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+* { box-sizing: border-box; }
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 2px solid #0a66c2;
+}
+
+h1 { font-size: 16px; margin: 0; color: #0a66c2; }
+
+.actions { display: flex; gap: 6px; }
+
+button {
+  background: #0a66c2;
+  color: white;
+  border: none;
+  padding: 6px 12px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  font-weight: 600;
+}
+button:hover { background: #084d92; }
+button.danger { background: #c53030; }
+button.danger:hover { background: #9b2c2c; }
+
+button.secondary { background: #6b7280; }
+button.secondary:hover { background: #4b5563; }
+button.row-delete {
+  background: transparent;
+  color: #c53030;
+  padding: 2px 6px;
+  font-size: 16px;
+  font-weight: bold;
+}
+button.row-delete:hover { background: #fee; }
+button.row-block {
+  background: transparent;
+  color: #6b7280;
+  border: none;
+  padding: 2px 4px;
+  font-size: 13px;
+  cursor: pointer;
+  opacity: 0.55;
+}
+button.row-block:hover { opacity: 1; background: #f3f4f6; border-radius: 3px; }
+.row-actions { display: flex; gap: 2px; align-items: center; white-space: nowrap; }
+
+#counter {
+  margin-bottom: 8px;
+  color: #555;
+  font-size: 12px;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+  border-bottom: 2px solid #e0e6eb;
+}
+.tabs .tab-btn {
+  background: transparent;
+  color: #555;
+  border: none;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  border-bottom: 3px solid transparent;
+  margin-bottom: -2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: inherit;
+}
+.tabs .tab-btn:hover { color: #0a66c2; }
+.tabs .tab-btn.active {
+  color: #0a66c2;
+  border-bottom-color: #0a66c2;
+}
+.tabs .tab-count {
+  background: #e0e6eb;
+  color: #555;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.tabs .tab-btn.active .tab-count {
+  background: #0a66c2;
+  color: white;
+}
+
+/* Notifications tab — unseen badge animates to red when there's unseen activity */
+.tab-count-unseen.has-unseen {
+  background: #c53030;
+  color: white;
+  animation: ljm-notif-pulse 1.2s ease-in-out infinite;
+}
+@keyframes ljm-notif-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.12); }
+}
+
+/* Sub-tabs inside the bell tab — toggle between 🤝 חיבורים and 💬 הודעות. */
+.notif-sub-tabs-row td {
+  padding: 0 !important;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+.notif-sub-tabs {
+  display: flex;
+  gap: 0;
+}
+.notif-sub-tab {
+  flex: 1;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 8px 12px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: color 0.15s, border-color 0.15s;
+}
+.notif-sub-tab:hover { color: #1d4ed8; background: #eff6ff; }
+.notif-sub-tab.active {
+  color: #0a66c2;
+  border-bottom-color: #0a66c2;
+  background: #fff;
+}
+.notif-sub-count {
+  font-size: 11px;
+  font-weight: 400;
+  color: #94a3b8;
+}
+.notif-sub-tab.active .notif-sub-count { color: #475569; }
+.notif-sub-badge {
+  display: inline-block;
+  background: #ef4444;
+  color: #fff;
+  border-radius: 10px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  min-width: 16px;
+  text-align: center;
+}
+
+.notif-cell {
+  padding: 0 !important;
+  border-bottom: 1px solid #eee;
+}
+.notif-cell.notif-unseen {
+  background: #eff6ff;
+  border-inline-start: 3px solid #0a66c2;
+}
+.notif-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.notif-photo {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: #f3f4f6;
+  border: 1px solid #e0e6eb;
+}
+.notif-photo-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  color: #9ca3af;
+}
+.notif-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.notif-text {
+  font-size: 13px;
+  color: #1d1d1d;
+  line-height: 1.4;
+}
+.notif-msg {
+  font-size: 11px;
+  color: #555;
+  font-style: italic;
+  background: white;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border-inline-start: 2px solid #93c5fd;
+  word-break: break-word;
+}
+.notif-meta {
+  font-size: 10px;
+  color: #777;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.notif-meta .notif-link {
+  color: #0a66c2;
+  text-decoration: none;
+}
+.notif-meta .notif-link:hover { text-decoration: underline; }
+.notif-when { white-space: nowrap; }
+
+button.notif-delete {
+  background: transparent;
+  color: #c53030;
+  border: none;
+  cursor: pointer;
+  font-size: 16px;
+  padding: 0 6px;
+  line-height: 1;
+  font-weight: bold;
+  align-self: flex-start;
+}
+button.notif-delete:hover { background: #fee; border-radius: 3px; }
+
+/* Rejected-jobs tab: reasoning cell + retry/delete buttons */
+td.rejection-reason {
+  font-size: 11px;
+  color: #6b2020;
+  line-height: 1.4;
+  font-style: italic;
+  max-width: 240px;
+  word-break: break-word;
+}
+button.reject-retry,
+button.reject-delete,
+button.reject-reeval {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 2px 6px;
+  line-height: 1;
+}
+button.reject-retry { color: #0a66c2; }
+button.reject-retry:hover { color: #084d92; background: #e8f0fc; border-radius: 3px; }
+button.reject-delete { color: #c53030; font-weight: bold; font-size: 16px; }
+button.reject-delete:hover { background: #fee; border-radius: 3px; }
+button.reject-reeval {
+  color: #047857;
+  font-size: 13px;
+  border: 1px solid #047857;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-weight: 600;
+}
+button.reject-reeval:hover:not(:disabled) { background: #dcfce7; }
+button.reject-reeval:disabled {
+  color: #9ca3af;
+  border-color: #d1d5db;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+table {
+  width: 100%;
+  max-width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+th {
+  background: #f3f6f8;
+  text-align: right;
+  padding: 8px 6px;
+  font-weight: 600;
+  border-bottom: 2px solid #e0e6eb;
+  position: sticky;
+  top: 0;
+}
+
+/* "Collapse all" button in the leftmost (last) header cell — clears every
+   open contacts panel / summary panel / interview-Q panel in one click. */
+.collapse-all-btn {
+  background: transparent;
+  border: 1px solid #9ca3af;
+  color: #4b5563;
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  font-family: inherit;
+}
+.collapse-all-btn:hover { background: #e5e7eb; color: #1f2937; }
+.collapse-all-btn:active { background: #d1d5db; }
+
+td {
+  padding: 6px;
+  border-bottom: 1px solid #eee;
+  vertical-align: top;
+}
+
+tr:hover td { background: #fafafa; }
+
+td.company {
+  font-weight: 600;
+  max-width: 180px;
+  word-break: break-word;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.company-display { flex: 1; min-width: 0; }
+td.company a {
+  color: #0a66c2;
+  text-decoration: none;
+}
+td.company a:hover { text-decoration: underline; }
+.company-empty {
+  color: #b0b0b0;
+  font-weight: normal;
+  font-style: italic;
+  font-size: 11px;
+}
+.edit-company {
+  background: transparent;
+  color: #777;
+  border: none;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 4px;
+  opacity: 0.5;
+  line-height: 1;
+}
+tr:hover .edit-company { opacity: 1; }
+.edit-company:hover { color: #0a66c2; background: #f3f6f8; border-radius: 3px; }
+.company-edit-input {
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid #0a66c2;
+  border-radius: 3px;
+  font-size: 12px;
+  font-family: inherit;
+  direction: rtl;
+  font-weight: 600;
+}
+.company-edit-input:focus { outline: none; }
+.contacts-disabled { color: #b0b0b0; font-size: 11px; }
+td.title { max-width: 220px; word-break: break-word; }
+/* Job title is now a hyperlink to the LinkedIn job posting. */
+td.title .job-title-link {
+  color: #0a66c2;
+  text-decoration: none;
+  font-weight: 500;
+}
+td.title .job-title-link:hover { text-decoration: underline; }
+/* Separate chevron button for opening the AI summary panel — no longer
+   inlined into the td so the link click doesn't conflict with the summary
+   toggle click. */
+.title-summary-toggle {
+  background: transparent;
+  border: none;
+  color: #888;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 4px;
+  margin-inline-start: 2px;
+  transition: transform 0.15s;
+  display: inline-block;
+}
+.title-summary-toggle:hover { color: #0a66c2; }
+.title-summary-toggle.expanded { transform: rotate(180deg); }
+
+/* ============================================================
+   Job summary expansion row
+   ============================================================ */
+.summary-row td {
+  background: #f8fafc;
+  padding: 10px 14px !important;
+  border-bottom: 2px solid #e0e6eb;
+}
+
+.summary-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: #333;
+}
+
+.summary-field strong {
+  color: #0a66c2;
+  margin-inline-end: 6px;
+}
+
+.tech-chip {
+  display: inline-block;
+  background: #dbeafe;
+  color: #1e40af;
+  border-radius: 10px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  margin-inline-end: 4px;
+  margin-bottom: 3px;
+}
+
+.summary-empty {
+  color: #888;
+  font-style: italic;
+  font-size: 11px;
+}
+
+.requirements-block {
+  margin: 4px 0 0;
+  padding: 8px 12px;
+  background: white;
+  border: 1px solid #e0e6eb;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #1d1d1d;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+/* ============================================================
+   AI settings panel + per-row summarize button
+   ============================================================ */
+
+.ai-settings {
+  margin-bottom: 12px;
+  border: 1px solid #e0e6eb;
+  border-radius: 6px;
+  background: #fafbfc;
+}
+.ai-settings summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: #0a66c2;
+}
+.ai-settings[open] summary {
+  border-bottom: 1px solid #e0e6eb;
+}
+.ai-settings-body {
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ai-settings-body label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #444;
+}
+.ai-settings-body input,
+.ai-settings-body select,
+.ai-settings-body textarea {
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  direction: ltr;
+  font-weight: normal;
+}
+.ai-settings-body textarea {
+  direction: rtl;
+  resize: vertical;
+  font-family: inherit;
+}
+.ai-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ai-status {
+  font-size: 11px;
+  color: #1f9d55;
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------
+   Telegram settings panel — reuses .ai-settings shell, adds
+   intro paragraph + chat-id row (input + discover button side
+   by side) + enable checkbox row styling.
+   ------------------------------------------------------------ */
+.telegram-settings .tg-intro {
+  margin: 0 0 4px 0;
+  padding: 8px 10px;
+  background: #eef6ff;
+  border: 1px solid #cfe2f5;
+  border-radius: 4px;
+  font-size: 11.5px;
+  color: #234;
+  line-height: 1.55;
+  font-weight: normal;
+}
+.telegram-settings .tg-intro code {
+  background: #fff;
+  border: 1px solid #cfd6dc;
+  border-radius: 3px;
+  padding: 1px 5px;
+  font-size: 11px;
+  direction: ltr;
+  display: inline-block;
+}
+.telegram-settings .tg-chat-row {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+.telegram-settings .tg-chat-row input {
+  flex: 1;
+}
+.telegram-settings .tg-chat-row button {
+  white-space: nowrap;
+  font-size: 11px;
+  padding: 4px 10px;
+  border: 1px solid #0a66c2;
+  background: #fff;
+  color: #0a66c2;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.telegram-settings .tg-chat-row button:hover:not(:disabled) {
+  background: #e8f0fc;
+}
+.telegram-settings .tg-enable-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.telegram-settings .tg-enable-row input {
+  width: auto;
+  margin: 0;
+}
+.telegram-settings #tg-send-test {
+  background: #fff;
+  border: 1px solid #047857;
+  color: #047857;
+}
+.telegram-settings #tg-send-test:hover:not(:disabled) {
+  background: #ecfdf5;
+}
+
+button.row-summarize {
+  background: transparent;
+  border: 1px solid #0a66c2;
+  color: #0a66c2;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 12px;
+  cursor: pointer;
+  margin-inline-end: 2px;
+}
+button.row-summarize:hover:not(:disabled) { background: #e8f0fc; }
+button.row-summarize:disabled { cursor: progress; opacity: 0.6; }
+
+.row-autoconnect-count {
+  width: 32px;
+  padding: 1px 2px;
+  font-size: 11px;
+  text-align: center;
+  border: 1px solid #047857;
+  border-radius: 4px;
+  margin-inline-end: 2px;
+  -moz-appearance: textfield;
+}
+.row-autoconnect-count::-webkit-outer-spin-button,
+.row-autoconnect-count::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+button.row-autoconnect {
+  background: transparent;
+  border: 1px solid #047857;
+  color: #047857;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
+  cursor: pointer;
+  margin-inline-end: 2px;
+}
+button.row-autoconnect:hover:not(:disabled) { background: #ecfdf5; }
+button.row-autoconnect:disabled {
+  color: #9ca3af;
+  border-color: #d1d5db;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+button.row-mutual-conns {
+  background: transparent;
+  border: 1px solid #6b21a8;
+  color: #6b21a8;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
+  cursor: pointer;
+  margin-inline-end: 2px;
+}
+button.row-mutual-conns:hover:not(:disabled) { background: #f3e8ff; }
+button.row-mutual-conns:disabled {
+  color: #9ca3af;
+  border-color: #d1d5db;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+/* Mutual-connections modal — pops up after content.js captures the list */
+.mc-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  z-index: 999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mc-modal {
+  background: white;
+  border-radius: 8px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.25);
+  width: 90%;
+  max-width: 560px;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  direction: rtl;
+}
+.mc-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid #e0e6eb;
+  background: #f3e8ff;
+  border-radius: 8px 8px 0 0;
+}
+.mc-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #6b21a8;
+}
+.mc-close {
+  background: transparent;
+  border: none;
+  font-size: 20px;
+  cursor: pointer;
+  color: #555;
+  padding: 0 6px;
+  line-height: 1;
+}
+.mc-close:hover { color: #000; }
+.mc-modal-sub {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: #555;
+  border-bottom: 1px solid #f0f0f0;
+}
+.mc-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mc-empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: #888;
+  font-size: 12px;
+  font-style: italic;
+}
+.mc-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  background: #fafbfc;
+  border: 1px solid #e0e6eb;
+  border-radius: 6px;
+}
+.mc-photo {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #f3f4f6;
+  border: 1px solid #e0e6eb;
+  flex-shrink: 0;
+}
+.mc-photo-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  color: #9ca3af;
+}
+.mc-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mc-name { font-weight: 600; font-size: 12px; color: #1d1d1d; }
+.mc-headline { font-size: 11px; color: #555; }
+.mc-link { font-size: 10px; color: #0a66c2; text-decoration: none; }
+.mc-link:hover { text-decoration: underline; }
+.mc-add {
+  background: #6b21a8;
+  color: white;
+  border: none;
+  padding: 5px 10px;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  font-family: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mc-add:hover:not(:disabled) { background: #581c87; }
+.mc-add:disabled {
+  background: #1f9d55;
+  cursor: default;
+  opacity: 0.85;
+}
+.mc-actions {
+  padding: 8px 14px 12px;
+  border-top: 1px solid #f0f0f0;
+  display: flex;
+  justify-content: flex-end;
+}
+.mc-add-all {
+  background: #6b21a8;
+  color: white;
+  border: none;
+  padding: 6px 14px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  font-weight: 600;
+}
+.mc-add-all:hover:not(:disabled) { background: #581c87; }
+.mc-add-all:disabled {
+  background: #1f9d55;
+  cursor: default;
+}
+
+.ai-personal { color: #6b21a8; }
+.ai-meta {
+  font-size: 10px;
+  color: #888;
+  margin-top: 4px;
+  font-style: italic;
+}
+
+/* ============================================================
+   Questionnaire panel — builds a structured Hebrew profile
+   ============================================================ */
+.questionnaire {
+  margin-bottom: 12px;
+  border: 1px solid #e0e6eb;
+  border-radius: 6px;
+  background: #fafbfc;
+}
+.questionnaire summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: #047857;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.questionnaire[open] summary { border-bottom: 1px solid #e0e6eb; }
+.q-status-pill {
+  background: #dcfce7;
+  color: #166534;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 10px;
+  font-weight: 700;
+}
+.questionnaire-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.q-intro {
+  margin: 0;
+  font-size: 11px;
+  color: #555;
+  line-height: 1.5;
+}
+.q-section {
+  border-top: 1px dashed #e0e6eb;
+  padding-top: 10px;
+}
+.q-section:first-child { border-top: none; padding-top: 0; }
+.q-section-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: #047857;
+  font-weight: 700;
+}
+.q-block {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  background: white;
+  border: 1px solid #e0e6eb;
+  border-radius: 4px;
+}
+.q-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1d1d1d;
+  margin-bottom: 6px;
+  line-height: 1.4;
+}
+.q-options {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.q-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 4px;
+  border-radius: 3px;
+  font-weight: normal;
+  color: #333;
+  line-height: 1.4;
+}
+.q-option:hover { background: #f3f6f8; }
+.q-option input {
+  margin: 2px 0 0;
+  cursor: pointer;
+  accent-color: #047857;
+  flex-shrink: 0;
+}
+.q-option input:checked + span { font-weight: 600; color: #047857; }
+
+.q-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid #e0e6eb;
+}
+#q-save-btn { background: #047857; }
+#q-save-btn:hover { background: #065f46; }
+
+.q-preview-details {
+  margin-top: 4px;
+  border: 1px solid #e0e6eb;
+  border-radius: 4px;
+  background: white;
+}
+.q-preview-details summary {
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: #555;
+}
+.q-preview {
+  margin: 0;
+  padding: 10px 12px;
+  border-top: 1px solid #e0e6eb;
+  font-family: inherit;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #1d1d1d;
+  max-height: 240px;
+  overflow-y: auto;
+  direction: rtl;
+}
+
+/* ============================================================
+   Agent chat panel — user gives feedback that influences future evaluations
+   ============================================================ */
+.ai-chat {
+  margin-bottom: 12px;
+  border: 1px solid #e0e6eb;
+  border-radius: 6px;
+  background: #fafbfc;
+}
+.ai-chat summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: #6b21a8;
+}
+.ai-chat[open] summary { border-bottom: 1px solid #e0e6eb; }
+
+/* Message-style chat — same shape, different accent color (blue, to mirror the
+   ✉️ contact button) so the two chats are visually distinct. */
+.msg-chat summary { color: #0a66c2; }
+.msg-chat .ai-chat-msg.ai-chat-user { background: #e8f0fc; }
+.msg-chat .ai-chat-msg.ai-chat-assistant { background: #dbeafe; }
+
+.ai-chat-body {
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-chat-history {
+  background: white;
+  border: 1px solid #e0e6eb;
+  border-radius: 4px;
+  padding: 8px;
+  height: 220px;
+  overflow-y: auto;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-chat-empty {
+  color: #888;
+  font-style: italic;
+  text-align: center;
+  padding: 30px 12px;
+}
+
+.ai-chat-msg {
+  padding: 6px 10px;
+  border-radius: 6px;
+  line-height: 1.4;
+  position: relative;
+}
+
+.ai-chat-delete {
+  position: absolute;
+  top: 2px;
+  inset-inline-start: 4px;
+  background: transparent;
+  border: none;
+  color: #999;
+  font-size: 14px;
+  font-weight: bold;
+  cursor: pointer;
+  padding: 0 5px;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s;
+  border-radius: 3px;
+}
+.ai-chat-msg:hover .ai-chat-delete { opacity: 1; }
+.ai-chat-delete:hover {
+  color: #c53030;
+  background: rgba(197, 48, 48, 0.1);
+}
+.ai-chat-msg.ai-chat-user {
+  background: #e8f0fc;
+  align-self: flex-end;
+  max-width: 80%;
+}
+.ai-chat-msg.ai-chat-assistant {
+  background: #f3e8ff;
+  align-self: flex-start;
+  max-width: 80%;
+}
+.ai-chat-role {
+  font-weight: 700;
+  font-size: 10px;
+  color: #555;
+  margin-bottom: 2px;
+}
+.ai-chat-text {
+  color: #1d1d1d;
+  word-break: break-word;
+}
+
+.ai-chat-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+.ai-chat-input-row textarea {
+  flex: 1;
+  resize: vertical;
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  direction: rtl;
+}
+.ai-chat-input-row button {
+  padding: 6px 16px;
+  font-size: 12px;
+  align-self: stretch;
+}
+
+.ai-chat-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: #666;
+}
+.link-btn {
+  background: transparent;
+  border: none;
+  color: #c53030;
+  cursor: pointer;
+  font-size: 11px;
+  text-decoration: underline;
+  padding: 0;
+}
+.link-btn:hover { color: #9b2c2c; }
+td.link a {
+  color: #0a66c2;
+  text-decoration: none;
+  font-size: 11px;
+}
+td.link a:hover { text-decoration: underline; }
+
+#empty-state {
+  padding: 30px 16px;
+  text-align: center;
+  color: #888;
+  font-size: 13px;
+}
+
+#jobs-table tbody:empty + #empty-state { display: block; }
+
+.contacts-toggle {
+  background: transparent;
+  color: #0a66c2;
+  border: 1px solid #0a66c2;
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 11px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.contacts-toggle:hover { background: #f3f6f8; }
+
+.expanded-row td {
+  background: #f8f9fa;
+  padding: 10px 14px !important;
+  border-bottom: 2px solid #e0e6eb;
+}
+
+.contacts-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* Prevent the expanded-row cell from being widened by long inner content. */
+  max-width: 100%;
+  overflow: hidden;
+}
+
+/* Top action row inside the contacts panel — holds the auto-connect button,
+   its count input, and the mutual-connections check button. These used to
+   live in the table row's .row-actions cell. */
+.contacts-top-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 0;
+  border-bottom: 1px dashed #e5e7eb;
+  margin-bottom: 4px;
+}
+.contacts-top-actions .row-autoconnect-count {
+  width: 48px;
+  padding: 3px 4px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.contacts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.contact-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 10px;
+  background: white;
+  border-radius: 4px;
+  font-size: 12px;
+  border: 1px solid #e0e6eb;
+}
+
+.contact-item.connect-sent {
+  background: #e8f5e9;
+  border-color: #a5d6a7;
+}
+
+/* Rejected-in-Telegram contacts get a muted/strikethrough look so the user
+   immediately sees they're excluded from auto /refresh proposals.
+   .contact-rejected wins over .connect-sent (more specific intent). */
+.contact-item.contact-rejected {
+  background: #fafafa;
+  border-color: #d4d4d4;
+  opacity: 0.7;
+}
+.contact-item.contact-rejected .contact-name {
+  text-decoration: line-through;
+  color: #888;
+}
+.contact-item.contact-rejected .contact-headline {
+  text-decoration: line-through;
+  color: #aaa;
+}
+
+.contact-badges-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.contact-reject-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  color: #c0392b;
+  background: #fde8e6;
+  border: 1px solid #f5c2bc;
+  border-radius: 3px;
+  padding: 1px 6px;
+}
+.contact-skip-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  color: #b45309;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  border-radius: 3px;
+  padding: 1px 6px;
+}
+button.contact-restore {
+  background: transparent;
+  border: 1px solid #16a34a;
+  color: #16a34a;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10px;
+  cursor: pointer;
+}
+button.contact-restore:hover { background: #ecfdf5; }
+
+.contact-row1 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  /* IMPORTANT: prevent long headlines from stretching the entire row beyond
+     the popup width. Without `min-width: 0`, flex children with overflow
+     content can force the parent to grow past its allocated space. */
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.contact-name-block {
+  flex: 1 1 0;
+  /* `width: 0` together with `flex: 1` is the classic trick that makes a
+     flex item with text-overflow children actually truncate. Without it,
+     the item's intrinsic content width wins over `min-width: 0` in some
+     browsers' layout passes. */
+  width: 0;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.25;
+  overflow: hidden;
+}
+.contact-name {
+  font-weight: 600;
+  color: #0a66c2;
+  text-decoration: none;
+  /* word-break: break-word would let very long names wrap to a 2nd line.
+     We prefer truncation so the row height stays consistent. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  max-width: 100%;
+}
+a.contact-name:hover { text-decoration: underline; }
+span.contact-name { color: #1f2937; } /* unclickable fallback uses neutral color */
+
+.contact-headline {
+  font-size: 11px;
+  color: #555;
+  font-weight: normal;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  max-width: 100%;
+}
+
+.contact-photo {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: #f3f4f6;
+  border: 1px solid #e0e6eb;
+}
+.contact-photo-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  color: #9ca3af;
+}
+
+.contact-date {
+  color: #888;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* legacy .contact-conn-date kept for compatibility but the date now appears above each pill */
+.contact-conn-date { display: none; }
+
+.status-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: flex-end;
+}
+
+.status-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.status-date {
+  font-size: 9px;
+  color: #6b7280;
+  white-space: nowrap;
+  height: 12px;
+  line-height: 12px;
+  font-weight: 600;
+}
+
+.status-pill {
+  background: #f3f4f6;
+  color: #888;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 2px 8px;
+  font-size: 10px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+  transition: all 0.12s;
+}
+
+.status-pill:hover {
+  border-color: #9ca3af;
+  color: #555;
+}
+
+.status-pill.active { font-weight: 700; }
+
+.status-pill.connectSent.active {
+  background: #dbeafe; color: #1e40af; border-color: #93c5fd;
+}
+.status-pill.connectAccepted.active {
+  background: #dcfce7; color: #166534; border-color: #86efac;
+}
+.status-pill.messageSent.active {
+  background: #dbeafe; color: #1e40af; border-color: #93c5fd;
+}
+.status-pill.messageReplied.active {
+  background: #dcfce7; color: #166534; border-color: #86efac;
+}
+.status-pill.cvSubmitted.active {
+  background: #f3e8ff; color: #6b21a8; border-color: #d8b4fe;
+}
+
+.contact-delete {
+  background: transparent;
+  color: #c53030;
+  border: none;
+  cursor: pointer;
+  font-size: 16px;
+  padding: 0 4px;
+  line-height: 1;
+  font-weight: bold;
+}
+.contact-delete:hover { background: #fee; border-radius: 3px; }
+
+button.contact-draft-msg {
+  background: transparent;
+  border: 1px solid #0a66c2;
+  color: #0a66c2;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 12px;
+  cursor: pointer;
+}
+button.contact-draft-msg:hover:not(:disabled) { background: #e8f0fc; }
+button.contact-draft-msg:disabled { cursor: progress; opacity: 0.6; }
+
+button.contact-edit-url {
+  background: transparent;
+  border: 1px solid #888;
+  color: #555;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+button.contact-edit-url:hover { background: #f0f0f0; }
+
+button.contact-send-msg {
+  background: #0a66c2;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+button.contact-send-msg:hover:not(:disabled) { background: #084d92; }
+button.contact-send-msg:disabled {
+  background: #d0dae5;
+  color: #6b7280;
+  cursor: not-allowed;
+}
+
+.draft-message-panel {
+  margin-top: 6px;
+  padding: 8px;
+  background: #f0f7ff;
+  border: 1px solid #b6d4f5;
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.draft-message-loading,
+.draft-message-error {
+  font-size: 12px;
+  color: #555;
+  text-align: center;
+  padding: 8px;
+}
+.draft-message-error { color: #c53030; }
+.draft-message-text {
+  width: 100%;
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6px 8px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  direction: rtl;
+  resize: vertical;
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+.draft-message-text:focus { outline: none; border-color: #0a66c2; }
+.draft-message-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.draft-message-actions button {
+  padding: 4px 10px;
+  font-size: 11px;
+  font-family: inherit;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.draft-msg-copy {
+  background: #0a66c2;
+  color: white;
+  border: none;
+  font-weight: 600;
+}
+.draft-msg-copy:hover { background: #084d92; }
+.draft-msg-regenerate {
+  background: transparent;
+  border: 1px solid #6b21a8;
+  color: #6b21a8;
+}
+.draft-msg-regenerate:hover { background: #f3e8ff; }
+.draft-msg-close {
+  background: transparent;
+  border: 1px solid #ccc;
+  color: #555;
+}
+.draft-msg-close:hover { background: #f3f4f6; }
+.draft-message-hint {
+  font-size: 10px;
+  color: #888;
+  font-style: italic;
+}
+
+.contacts-empty {
+  color: #888;
+  font-size: 11px;
+  font-style: italic;
+  padding: 4px 0;
+}
+
+.contacts-actions-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 6px;
+  padding: 4px 0;
+}
+.contacts-actions-row button.company-refresh-contacts {
+  background: transparent;
+  border: 1px solid #0a66c2;
+  color: #0a66c2;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.contacts-actions-row button.company-refresh-contacts:hover:not(:disabled) {
+  background: #e8f0fc;
+}
+.contacts-actions-row button.company-refresh-contacts:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.contacts-actions-row button.company-reset-state {
+  background: transparent;
+  border: 1px solid #b45309;
+  color: #b45309;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.contacts-actions-row button.company-reset-state:hover {
+  background: #fef3c7;
+}
+.contacts-refresh-status {
+  font-size: 11px;
+  color: #1f9d55;
+  font-weight: 600;
+}
+
+.add-contact-form {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.add-contact-form input {
+  flex: 1;
+  padding: 5px 10px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  font-size: 12px;
+  direction: rtl;
+  font-family: inherit;
+}
+
+.add-contact-form input:focus {
+  outline: none;
+  border-color: #0a66c2;
+}
+
+.add-contact-form button {
+  padding: 5px 14px;
+  font-size: 12px;
+}
+
+/* ============================================================
+   Interview-questions feature (per-job, scraped from theworker.co.il)
+   ============================================================ */
+
+.job-interview-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #e0e6eb;
+}
+
+button.job-interview-questions {
+  background: #fff;
+  border: 1px solid #d97706;
+  color: #b45309;
+  border-radius: 4px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  align-self: flex-start;
+}
+button.job-interview-questions:hover:not(:disabled) { background: #fef3c7; }
+button.job-interview-questions:disabled {
+  opacity: 0.7;
+  cursor: progress;
+  background: #fef3c7;
+}
+
+.interview-questions-panel:empty { display: none; }
+.interview-questions-panel {
+  padding: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.interview-questions-loading,
+.interview-questions-error {
+  font-size: 12px;
+  color: #555;
+  text-align: center;
+  padding: 10px;
+  background: #fff;
+  border-radius: 4px;
+}
+.interview-questions-error { color: #c0392b; background: #fff5f5; }
+
+.interview-questions-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #92400e;
+}
+.interview-questions-header .iq-meta {
+  font-size: 10px;
+  font-weight: normal;
+  color: #888;
+}
+
+.interview-questions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Role group — outer collapsible. Click the header to reveal per-date cards. */
+.iq-role-group {
+  background: #fff;
+  border: 1px solid #fcd34d;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.iq-role-toggle {
+  background: #fef3c7;
+  border: none;
+  color: #92400e;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 7px 10px;
+  width: 100%;
+  text-align: right;
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.iq-role-toggle:hover { background: #fde68a; }
+.iq-role-toggle .iq-role-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.iq-role-toggle .iq-role-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: #b45309;
+  background: #fff;
+  padding: 1px 8px;
+  border-radius: 10px;
+  white-space: nowrap;
+}
+.iq-role-toggle .iq-chevron {
+  font-size: 10px;
+  color: #b45309;
+  transition: transform 0.15s;
+}
+.iq-role-group.expanded .iq-role-toggle .iq-chevron { transform: rotate(180deg); }
+.iq-role-content {
+  display: none;
+  padding: 6px 8px 8px;
+  background: #fffdf2;
+  flex-direction: column;
+  gap: 4px;
+}
+.iq-role-group.expanded .iq-role-content {
+  display: flex;
+}
+
+.interview-question-item {
+  background: #fff;
+  border: 1px solid #fde68a;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.interview-question-item button.interview-q-toggle {
+  background: transparent;
+  border: none;
+  color: #1f2937;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 6px 8px;
+  width: 100%;
+  text-align: right;
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.interview-question-item button.interview-q-toggle:hover { background: #fef9c3; }
+.interview-question-item .iq-role {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #b45309;
+}
+.interview-question-item .iq-month {
+  font-size: 10px;
+  font-weight: normal;
+  color: #6b7280;
+  white-space: nowrap;
+}
+.interview-question-item .iq-posted {
+  font-size: 10px;
+  font-weight: normal;
+  color: #9ca3af;
+  white-space: nowrap;
+}
+.interview-question-item .iq-chevron {
+  font-size: 9px;
+  color: #9ca3af;
+  transition: transform 0.15s;
+}
+.interview-question-item.expanded .iq-chevron { transform: rotate(180deg); }
+
+.interview-question-content {
+  display: none;
+  padding: 6px 10px 10px;
+  font-size: 11px;
+  color: #374151;
+  border-top: 1px solid #fde68a;
+  background: #fffdf2;
+  line-height: 1.5;
+}
+.interview-question-item.expanded .interview-question-content { display: block; }
+
+.interview-question-content .iq-process,
+.interview-question-content .iq-question {
+  margin-bottom: 6px;
+  word-break: break-word;
+  /* preserve line breaks coming from multi-bullet leaves */
+  white-space: pre-wrap;
+}
+.interview-question-content strong { color: #b45309; }
+.interview-question-content .iq-source-link {
+  display: inline-block;
+  font-size: 10px;
+  color: #0a66c2;
+  margin-top: 4px;
+}
+
+.interview-questions-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.interview-questions-actions button {
+  background: transparent;
+  border: 1px solid #d97706;
+  color: #b45309;
+  border-radius: 3px;
+  padding: 3px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.interview-questions-actions button:hover { background: #fef3c7; }
+.interview-questions-actions .interview-q-link {
+  font-size: 11px;
+  color: #0a66c2;
+  margin-inline-end: auto; /* push to start of the actions row */
+}
