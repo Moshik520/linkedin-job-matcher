@@ -1108,11 +1108,39 @@ function deepGetAllElements(root) {
   return all;
 }
 
+// Detect whether a conversation row has unread (new, not-yet-read) messages.
+// LinkedIn marks unread rows in several overlapping ways: a CSS modifier like
+// `--unread`, an aria-label containing "unread"/"new"/"לא נקרא", or a numeric
+// badge/counter element. Match ANY of these — false positives are rare and
+// (thanks to lastReplyPreview dedup) self-correct on the next scan.
+function _isMessagingRowUnread(row) {
+  if (!row) return false;
+  // 1. CSS class on the row itself or any descendant — "unread" appears in
+  //    LinkedIn's class modifier (e.g. msg-conversation-card--unread).
+  const rowCls = (row.className || '').toString();
+  if (/unread/i.test(rowCls)) return true;
+  if (row.querySelector && row.querySelector('[class*="unread" i]')) return true;
+  // 2. aria-label hint
+  const aria = (row.getAttribute('aria-label') || '').toLowerCase();
+  if (/unread|לא\s*נקרא|חדש/.test(aria)) return true;
+  // 3. Numeric badge/counter (some skins render a pill with a count)
+  const badge = row.querySelector && row.querySelector(
+    '[class*="badge" i], [class*="notification-badge" i], [class*="unread-count" i]'
+  );
+  if (badge) {
+    const t = (badge.innerText || badge.textContent || '').trim();
+    if (t && /^\d+$/.test(t)) return true;
+  }
+  return false;
+}
+
 function extractMessagingActivity() {
   const results = [];
 
   // 1. Conversation rows — appears both on /messaging/ inbox AND in the overlay's collapsed list.
   //    Use deep query so we also see into shadow roots used by the redesigned LinkedIn UI.
+  //    Filter to UNREAD rows only — we don't want to re-process every old conversation
+  //    in the inbox on every refresh.
   const rowSelectors = [
     'li.msg-conversation-listitem',
     '[class*="msg-conversation-listitem"]',
@@ -1125,7 +1153,10 @@ function extractMessagingActivity() {
     const list = deepQuerySelectorAll(sel);
     if (list.length) { rows = list; break; }
   }
+  let unreadCount = 0;
   for (const row of rows) {
+    if (!_isMessagingRowUnread(row)) continue;
+    unreadCount++;
     const nameEl = row.querySelector(
       '[class*="msg-conversation-listitem__participant-names"], ' +
       '[class*="msg-conversation-card__participant-names"], ' +
@@ -1140,8 +1171,11 @@ function extractMessagingActivity() {
     const preview = (previewEl && previewEl.innerText || '').trim();
     if (name) {
       const direction = detectMessageDirection(preview, name);
-      results.push({ name, preview, direction, source: 'list' });
+      results.push({ name, preview, direction, source: 'list', unread: true });
     }
+  }
+  if (rows.length > 0) {
+    console.log('[LJM] messaging: ' + rows.length + ' rows · ' + unreadCount + ' unread');
   }
 
   // 2. Open chat bubbles in the floating overlay — legacy LinkedIn UI (deep search for shadow roots too)
@@ -1288,7 +1322,7 @@ function findFloatingMessagingWidget() {
 // contact within the last 7 days (prevents spam from analyze* running every tick).
 // Returns `true` if a notification was actually appended, `false` if it was
 // deduplicated (no-op).
-async function pushNotification({ type, contactName, companyName, profileUrl, photoUrl, msg }) {
+async function pushNotification({ type, contactName, companyName, profileUrl, photoUrl, msg, replyKind }) {
   if (!type || !contactName) return false;
   return new Promise(resolve => {
     chrome.storage.local.get({ notifications: [] }, ({ notifications }) => {
@@ -1297,11 +1331,23 @@ async function pushNotification({ type, contactName, companyName, profileUrl, ph
       const dupWindow = 7 * 24 * 60 * 60 * 1000;
       const targetName = (contactName || '').toLowerCase().trim();
       const targetCompany = (companyName || '').toLowerCase().trim();
+      // Normalize preview text — collapse whitespace + trim — so LinkedIn's
+      // occasional render-time differences (e.g. extra newline) don't break
+      // the dedup match for the SAME message.
+      const normMsg = (s) => (s || '').replace(/\s+/g, ' ').trim();
+      const targetMsg = normMsg(msg);
       const isDupe = list.some(n =>
         n.type === type &&
         (n.contactName || '').toLowerCase().trim() === targetName &&
         (n.companyName || '').toLowerCase().trim() === targetCompany &&
-        (now - n.ts) < dupWindow
+        (now - n.ts) < dupWindow &&
+        // For message_received, distinct preview text = distinct event.
+        // Bob's "hey thanks" Monday and Bob's "let's chat?" Tuesday are
+        // both real notifications even though sender/company match.
+        // Other types (connect_accepted) keep the original behavior —
+        // a person only accepts your invitation once, so name+company is
+        // a sufficient dedup key.
+        (type !== 'message_received' || normMsg(n.msg) === targetMsg)
       );
       if (isDupe) { resolve(false); return; }
       list.push({
@@ -1313,6 +1359,7 @@ async function pushNotification({ type, contactName, companyName, profileUrl, ph
         profileUrl: profileUrl || '',
         photoUrl: photoUrl || '',
         msg: msg || '',
+        replyKind: replyKind || '',
         seen: false
       });
       // Keep last 200
@@ -1630,24 +1677,68 @@ function analyzeMessaging() {
             };
           }
           if (!c.statusDates) c.statusDates = {};
-          if (!c.status[targetStatusKey]) {
-            c.status[targetStatusKey] = true;
-            if (!c.statusDates[targetStatusKey]) {
-              c.statusDates[targetStatusKey] = new Date().toISOString();
+
+          if (targetStatusKey === 'messageSent') {
+            // Outgoing — just flip the flag the first time; no notification.
+            if (!c.status.messageSent) {
+              c.status.messageSent = true;
+              if (!c.statusDates.messageSent) {
+                c.statusDates.messageSent = new Date().toISOString();
+              }
+              changed = true;
+              console.log('[LJM] auto-marked messageSent for', c.name, '@', company);
             }
+          } else if (targetStatusKey === 'messageReplied') {
+            // Incoming message — classify by the contact's PRIOR state, then
+            // bump a counter so subsequent messages from the same person also
+            // surface as notifications (not just the first reply).
+            //
+            // Dedup by exact preview text so the same conversation row
+            // appearing across multiple analyze() ticks counts once.
+            const newPreview = (row.preview || '').replace(/\s+/g, ' ').trim();
+            const lastPreview = (c.status.lastReplyPreview || '').replace(/\s+/g, ' ').trim();
+            if (newPreview && newPreview === lastPreview) {
+              // Same message we already processed for this contact — skip.
+              continue;
+            }
+
+            const hadSent = !!c.status.messageSent;
+            const priorReplyCount = c.status.messageReplyCount || 0;
+            let replyKind;
+            if (!hadSent) {
+              // They messaged us before we ever reached out — unprompted contact.
+              replyKind = 'unprompted';
+            } else if (priorReplyCount === 0) {
+              // First time they reply to OUR outreach.
+              replyKind = 'first-reply';
+            } else {
+              // They've replied before; this is an additional message.
+              replyKind = 'follow-up';
+            }
+
+            // Update state.
+            if (!c.status.messageReplied) {
+              c.status.messageReplied = true;
+              if (!c.statusDates.messageReplied) {
+                c.statusDates.messageReplied = new Date().toISOString();
+              }
+            }
+            c.status.messageReplyCount = priorReplyCount + 1;
+            c.status.lastReplyPreview = newPreview;
+            c.statusDates.lastMessageReplied = new Date().toISOString();
             changed = true;
-            console.log('[LJM] auto-marked', targetStatusKey, 'for', c.name, '@', company);
-            // Only the incoming-direction case is a real "new message FROM them" event.
-            if (targetStatusKey === 'messageReplied') {
-              pushNotification({
-                type: 'message_received',
-                contactName: c.name,
-                companyName: company,
-                profileUrl: c.profileUrl,
-                photoUrl: c.photoUrl,
-                msg: row.preview || ''
-              });
-            }
+            console.log('[LJM] message reply ·', c.name, '@', company,
+              '· kind=' + replyKind, '· count=' + c.status.messageReplyCount);
+
+            pushNotification({
+              type: 'message_received',
+              contactName: c.name,
+              companyName: company,
+              profileUrl: c.profileUrl,
+              photoUrl: c.photoUrl,
+              msg: row.preview || '',
+              replyKind
+            });
           }
         }
       }

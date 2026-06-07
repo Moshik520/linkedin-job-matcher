@@ -1187,7 +1187,19 @@ function buildNotificationText(n) {
   const name = `<strong>${escapeHtml(n.contactName || '')}</strong>`;
   const company = n.companyName ? ` מ-<strong>${escapeHtml(n.companyName)}</strong>` : '';
   if (n.type === 'connect_accepted') return `🤝 ${name}${company} החזיר/ה לך חיבור!`;
-  if (n.type === 'message_received') return `💬 ${name}${company} שלח/ה לך הודעה חדשה`;
+  if (n.type === 'message_received') {
+    // Classify by the contact's relationship history captured at push time.
+    if (n.replyKind === 'first-reply') {
+      return `💬 ${name}${company} ענה/תה לך לראשונה על ההודעה שלך`;
+    }
+    if (n.replyKind === 'follow-up') {
+      return `💬 ${name}${company} שלח/ה לך הודעה נוספת`;
+    }
+    if (n.replyKind === 'unprompted') {
+      return `💬 ${name}${company} שלח/ה לך הודעה ביוזמתו/ה`;
+    }
+    return `💬 ${name}${company} שלח/ה לך הודעה חדשה`;
+  }
   return `${name}${company}`;
 }
 
