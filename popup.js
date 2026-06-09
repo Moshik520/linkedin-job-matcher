@@ -5,9 +5,21 @@ const exportBtn = document.getElementById('export-btn');
 const clearBtn = document.getElementById('clear-btn');
 const clearBlocksBtn = document.getElementById('clear-blocks-btn');
 
+// Stores jobIds (not company names) of jobs whose contacts panel is currently
+// expanded. Was once per-company but that collapsed/expanded ALL jobs at the
+// same company in lock-step, which broke when two different roles existed at
+// the same company. Kept the name for backwards-compat with the persisted
+// state shape — stale company-name entries in saved state just won't match
+// any job row's jobId, so they harmlessly disappear after first render.
 const expandedCompanies = new Set();
 const expandedSummaries = new Set();
 const expandedInterviewPanels = new Set(); // jobIds whose interview-Q panel is open
+const expandedMessageHistories = new Set(); // "<company>::<index>" keys whose message-history panel is open
+// Per-job auto-connect count chosen by the user (in-memory only — survives
+// re-renders inside the same popup session but resets to 1 when the popup
+// is reopened). Without this, the `<select>` resets on every render because
+// any storage change triggers loadAll() which rebuilds the whole table.
+const autoConnectCounts = new Map();
 let currentTab = 'matched';
 let notificationsSubTab = 'connections'; // within the bell tab: 'connections' | 'messages'
 
@@ -49,6 +61,7 @@ function savePopupUiState() {
     expandedCompanies: [...expandedCompanies],
     expandedSummaries: [...expandedSummaries],
     expandedInterviewPanels: [...expandedInterviewPanels],
+    expandedMessageHistories: [...expandedMessageHistories],
     scrollY: _getScrollY(),
     ts: Date.now()
   };
@@ -77,6 +90,10 @@ function restorePopupUiState() {
         if (Array.isArray(s.expandedInterviewPanels)) {
           expandedInterviewPanels.clear();
           s.expandedInterviewPanels.forEach(j => expandedInterviewPanels.add(j));
+        }
+        if (Array.isArray(s.expandedMessageHistories)) {
+          expandedMessageHistories.clear();
+          s.expandedMessageHistories.forEach(k => expandedMessageHistories.add(k));
         }
         // Sync tab button highlight (loadAll renders TBODY but the tab btns
         // come from popup.html and need their .active class updated).
@@ -116,8 +133,14 @@ document.addEventListener('visibilitychange', () => {
 const TABLE_HEADERS = {
   // "קישור למשרה" column merged into the תפקיד cell — the job title is now
   // a hyperlink to the LinkedIn job posting.
-  matched: ['חברה', 'תפקיד', 'אנשי קשר', ''],
-  rejected: ['חברה', 'תפקיד', 'סיבה לדחייה', ''],
+  // "פורסם" is a narrow column showing the LinkedIn "X weeks ago" / Hebrew
+  // equivalent so you can see at a glance how stale a posting is.
+  matched: ['חברה', 'פורסם', 'תפקיד', 'אנשי קשר', ''],
+  rejected: ['חברה', 'פורסם', 'תפקיד', 'סיבה לדחייה', ''],
+  // Same layout as matched, plus a "הוגש ע"י" column that names the contact
+  // (or contacts) whose "קו"ח הוגשו" pill was toggled while this job was
+  // expanded — surfacing accountability for past submissions.
+  submitted: ['חברה', 'פורסם', 'תפקיד', 'אנשי קשר', 'הוגש ע"י', ''],
   notifications: [] // single-cell rich rows — no column headers
 };
 
@@ -701,6 +724,28 @@ async function saveContactDraft(companyName, contactIndex, opts) {
   }
 }
 
+// Toggle the message-history panel for a (company, contactIndex) pair.
+// State lives in `expandedMessageHistories` and persists across popup opens via
+// savePopupUiState. The panel HTML is always rendered (hidden via [hidden]
+// when closed), so toggling just flips the attribute — no re-render needed.
+function onMessageHistoryToggle(companyName, contactIndex) {
+  if (!companyName || !(contactIndex >= 0)) return;
+  const key = companyName + '::' + contactIndex;
+  const opening = !expandedMessageHistories.has(key);
+  if (opening) expandedMessageHistories.add(key);
+  else expandedMessageHistories.delete(key);
+  // Flip the [hidden] attribute on the panel wrap + the .open class on the btn.
+  const panel = tbody.querySelector(
+    `.message-history-panel-wrap[data-history-key="${CSS.escape(key)}"]`
+  );
+  if (panel) panel.toggleAttribute('hidden', !opening);
+  const btn = tbody.querySelector(
+    `.message-history-btn[data-company="${CSS.escape(companyName)}"][data-index="${contactIndex}"]`
+  );
+  if (btn) btn.classList.toggle('open', opening);
+  savePopupUiState();
+}
+
 async function onDraftMessageClick(companyName, contactIndex) {
   const { companyContacts = {}, savedJobs = [] } = await new Promise(r =>
     chrome.storage.local.get({ companyContacts: {}, savedJobs: [] }, r));
@@ -873,7 +918,14 @@ async function onAutoConnectClick(jobId, slug, companyName, count) {
       requestedAt: new Date().toISOString()
     }
   }, r));
-  window.open(`https://www.linkedin.com/company/${slug}/people/`, '_blank');
+  // Open in a BACKGROUND tab (active:false) so the popup stays open and the
+  // user isn't yanked away from whatever they were doing in the table. The
+  // content-script flow on the company /people/ page reads pendingAutoConnect
+  // from storage and runs the click sequence regardless of foreground/background.
+  chrome.tabs.create({
+    url: `https://www.linkedin.com/company/${slug}/people/`,
+    active: false
+  });
 }
 
 // Opens the company's main page and triggers content.js to click the
@@ -900,12 +952,14 @@ function formatDate(iso) {
   return d.toLocaleDateString('he-IL');
 }
 
-const STATUS_KEYS = ['connectSent', 'connectAccepted', 'messageSent', 'messageReplied', 'cvSubmitted'];
+// `messageSent` + `messageReplied` were removed as pill keys in Iteration 17 —
+// they're now tracked as discrete entries in `contact.messageHistory` instead,
+// so we can show per-job context and aggregate across companies (same person
+// added under multiple companies via profileUrl).
+const STATUS_KEYS = ['connectSent', 'connectAccepted', 'cvSubmitted'];
 const STATUS_LABELS = {
   connectSent: 'חיבור נשלח',
   connectAccepted: 'חיבור אושר',
-  messageSent: 'הודעה ראשונית נשלחה',
-  messageReplied: 'ענה להודעה ראשונית',
   cvSubmitted: 'קו"ח הוגשו'
 };
 
@@ -914,6 +968,8 @@ function normalizeContact(c) {
     c.status = {
       connectSent: true,
       connectAccepted: !!c.responded,
+      // Legacy keys — kept on the object so old data isn't destroyed even
+      // though we no longer render them as pills.
       messageSent: false,
       messageReplied: false,
       cvSubmitted: false
@@ -934,7 +990,203 @@ function normalizeContact(c) {
   if (c.status.connectAccepted && !c.statusDates.connectAccepted) {
     c.statusDates.connectAccepted = c.connectionDate || c.addedAt || null;
   }
+  // Iteration 17 — message-history list. Each entry:
+  //   { type: 'sent' | 'received', jobId, jobTitle, jobCompany, date /* ISO */ }
+  if (!Array.isArray(c.messageHistory)) c.messageHistory = [];
   return c;
+}
+
+// Format an absolute posting timestamp into a fresh relative "X ago" string.
+// Used by the matched / submitted / rejected tables so the "פורסם" column
+// re-computes on every render — a job that read "8 hours ago" when scanned
+// will read "9 hours ago" an hour later, "1 day ago" once it crosses 24h,
+// and so on. `reposted` preserves LinkedIn's "Reposted" prefix.
+function _formatRelativeAgo(ts, reposted) {
+  if (!ts || typeof ts !== 'number') return '';
+  const diff = Date.now() - ts;
+  if (diff < 0) return '';
+  const prefix = reposted ? 'Reposted ' : '';
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 1) return prefix + 'just now';
+  if (minutes < 60) return prefix + `${minutes} minute${minutes === 1 ? '' : 's'} ago`;
+  const hours = Math.floor(diff / 3_600_000);
+  if (hours < 24) return prefix + `${hours} hour${hours === 1 ? '' : 's'} ago`;
+  const days = Math.floor(diff / 86_400_000);
+  if (days < 7) return prefix + `${days} day${days === 1 ? '' : 's'} ago`;
+  const weeks = Math.floor(diff / 604_800_000);
+  if (weeks < 5) return prefix + `${weeks} week${weeks === 1 ? '' : 's'} ago`;
+  const months = Math.floor(diff / (30 * 86_400_000));
+  if (months < 12) return prefix + `${months} month${months === 1 ? '' : 's'} ago`;
+  const years = Math.floor(diff / (365 * 86_400_000));
+  return prefix + `${years} year${years === 1 ? '' : 's'} ago`;
+}
+
+// Pick the freshest "posted X ago" label for a job — prefer the live-computed
+// relative time from `postedAtTs`, fall back to the static `postedAt` string
+// for legacy records (or when extraction couldn't parse the relative form).
+function _postedLabel(j) {
+  if (!j) return '';
+  if (typeof j.postedAtTs === 'number') {
+    const fresh = _formatRelativeAgo(j.postedAtTs, !!j.postedAtReposted);
+    if (fresh) return fresh;
+  }
+  return j.postedAt || '';
+}
+
+// Mirror of `_normalizeProfileSlug` in content.js — needed in the popup so the
+// cross-company message-history aggregator can match contacts by canonical
+// profile-URL slug regardless of formatting variations (/in/foo vs /in/foo/).
+function _normalizeProfileSlug(url) {
+  if (!url) return '';
+  const m = String(url).match(/\/in\/([^/?#]+)/i);
+  return m ? m[1].toLowerCase().replace(/\/$/, '') : '';
+}
+
+// Collect a contact's message history across EVERY company entry that shares
+// the same profileUrl (the same person added separately under different
+// companies after a job change). When no profileUrl exists (legacy contact),
+// returns just this contact's own list.
+//
+// Result is sorted by date desc (newest first).
+function _collectMessageHistory(targetContact, companyContacts) {
+  const own = Array.isArray(targetContact && targetContact.messageHistory)
+    ? targetContact.messageHistory : [];
+  const slug = _normalizeProfileSlug(targetContact && targetContact.profileUrl);
+  if (!slug) return [...own].sort(_messageHistoryDateDesc);
+  const collected = [];
+  for (const [, list] of Object.entries(companyContacts || {})) {
+    for (const c of (list || [])) {
+      if (c === targetContact) {
+        for (const e of (c.messageHistory || [])) collected.push(e);
+        continue;
+      }
+      if (_normalizeProfileSlug(c.profileUrl) === slug) {
+        for (const e of (c.messageHistory || [])) collected.push(e);
+      }
+    }
+  }
+  return collected.sort(_messageHistoryDateDesc);
+}
+
+function _messageHistoryDateDesc(a, b) {
+  const da = new Date(a && a.date || 0).getTime();
+  const db = new Date(b && b.date || 0).getTime();
+  return db - da;
+}
+
+// Sort contacts within a company so the most engaged people surface first.
+// Ranking tiers (higher = earlier in the list):
+//   tier 1: contacts with messageHistory entries (sorted by count desc — uses
+//           cross-company aggregation so the same person tracked under multiple
+//           companies ranks by their total activity, not just this company's
+//           local count)
+//   tier 2: connectAccepted = true (no messages yet, but the connection landed)
+//   tier 3: connectSent only — invitation sent, no acceptance yet
+//   tier 4: anything else (no connection state — fallback at the bottom)
+// Returns an array of ORIGINAL indices into `contacts` (so the caller can use
+// these as `data-index` without breaking storage lookups that rely on the
+// original position).
+function _sortedContactIndices(contacts, contactsByCompany) {
+  if (!Array.isArray(contacts) || contacts.length <= 1) {
+    return contacts.map((_, i) => i);
+  }
+  // Pre-compute message counts once per contact (avoids O(N*M) blow-up where
+  // M is total contacts in storage).
+  const counts = contacts.map(c => _collectMessageHistory(c, contactsByCompany).length);
+  const indices = contacts.map((_, i) => i);
+  const rank = (i) => {
+    const c = contacts[i];
+    if (counts[i] > 0) return 1000 + counts[i];          // tier 1
+    if (c && c.status && c.status.connectAccepted) return 500; // tier 2
+    if (c && c.status && c.status.connectSent) return 100;     // tier 3
+    return 0;                                                  // tier 4
+  };
+  return indices.sort((a, b) => {
+    const ra = rank(a), rb = rank(b);
+    if (ra !== rb) return rb - ra;
+    // Within the same tier — stable secondary sort by addedAt desc (newer first).
+    const ta = Date.parse((contacts[a] && contacts[a].addedAt) || '') || 0;
+    const tb = Date.parse((contacts[b] && contacts[b].addedAt) || '') || 0;
+    return tb - ta;
+  });
+}
+
+// Build a stable identifier for a contact used to track "do-not-auto-add"
+// blocks per company. Prefers the LinkedIn profile slug (/in/<slug>); falls
+// back to a normalized name for contacts without a URL. Empty string when
+// there's nothing usable to key on.
+function _contactBlockKey(c) {
+  if (c && c.profileUrl) {
+    const m = String(c.profileUrl).match(/\/in\/([^/?#]+)/i);
+    if (m) return 'slug:' + m[1].toLowerCase().replace(/\/$/, '');
+  }
+  if (c && c.name) return 'name:' + String(c.name).toLowerCase().trim();
+  return '';
+}
+
+// Used by the new "💬 הודעה" message-send path AND the message-history append
+// helper. Mirrors the existing job-picker in onDraftMessageClick (lines
+// 713-717) — first match-verdict, then maybe, then any.
+function pickRelevantJob(company, savedJobs) {
+  const target = (company || '').trim();
+  const companyJobs = (savedJobs || []).filter(j => (j.company || '').trim() === target);
+  return companyJobs.find(j => j.verdict === 'match')
+      || companyJobs.find(j => j.verdict === 'maybe')
+      || companyJobs[0]
+      || null;
+}
+
+// Build a Map<jobId, [{contactName, contactCompany, date}, ...]> for every
+// job whose CV has been submitted via at least one tracked contact. A job is
+// "in the submitted tab" iff any contact's `cvSubmittedFor.jobId` points to
+// it. Same-name contacts at the same company submitting for the same job
+// would appear once per contact, surfaced via the "הוגש ע"י" column.
+function _buildSubmittedByMap(jobs, companyContacts) {
+  const map = new Map();
+  if (!jobs || !companyContacts) return map;
+  const jobIds = new Set(jobs.map(j => j && j.id).filter(Boolean));
+  for (const [companyKey, list] of Object.entries(companyContacts)) {
+    for (const c of (list || [])) {
+      const ref = c && c.cvSubmittedFor;
+      if (!ref || !ref.jobId) continue;
+      if (!jobIds.has(ref.jobId)) continue;
+      const arr = map.get(ref.jobId) || [];
+      arr.push({ contactName: c.name, contactCompany: companyKey, date: ref.date || null });
+      map.set(ref.jobId, arr);
+    }
+  }
+  return map;
+}
+
+// Render the inline message-history panel HTML for a contact (already-sorted
+// `history` array). Each entry: { type, jobId, jobTitle, jobCompany, date }.
+function _renderMessageHistoryPanelHTML(history) {
+  if (!history || !history.length) {
+    return `
+      <div class="message-history-panel">
+        <div class="message-history-empty">אין עדיין היסטוריה — הודעות שתשלח דרך התוסף יישמרו כאן.</div>
+      </div>
+    `;
+  }
+  const rows = history.map(ev => {
+    const icon = ev.type === 'received' ? '📥' : '📤';
+    const verb = ev.type === 'received' ? 'התקבל מענה בנושא משרת' : 'נשלחה הודעה ראשונית בקשר למשרת';
+    const jobLabel = ev.jobTitle || '(לא מקושר למשרה)';
+    // Format: "נשלחה הודעה ראשונית בקשר למשרת <Title> בחברת <Company>"
+    const companySuffix = ev.jobCompany
+      ? ` בחברת <strong><bdi>${escapeHtml(ev.jobCompany)}</bdi></strong>`
+      : '';
+    const dateLabel = ev.date ? ' · ' + formatStatusDateTime(ev.date) : '';
+    return `
+      <div class="message-history-row message-history-${ev.type === 'received' ? 'recv' : 'sent'}">
+        <span class="message-history-icon">${icon}</span>
+        <span class="message-history-text">
+          ${escapeHtml(verb)} <strong><bdi>${escapeHtml(jobLabel)}</bdi></strong>${companySuffix}<span class="message-history-date">${escapeHtml(dateLabel)}</span>
+        </span>
+      </div>
+    `;
+  }).join('');
+  return `<div class="message-history-panel">${rows}</div>`;
 }
 
 function formatStatusDate(d) {
@@ -952,7 +1204,8 @@ function formatStatusDateTime(d) {
 }
 
 // Status keys that should display hour+minute (events that can happen multiple times per day).
-const STATUS_KEYS_WITH_TIME = new Set(['messageSent', 'messageReplied']);
+// Empty now that messageSent/messageReplied are tracked via messageHistory (Iteration 17).
+const STATUS_KEYS_WITH_TIME = new Set();
 
 function formatStatusDateForKey(key, d) {
   return STATUS_KEYS_WITH_TIME.has(key) ? formatStatusDateTime(d) : formatStatusDate(d);
@@ -971,13 +1224,23 @@ function loadAll() {
     const backfilledCompanies = backfillCompanies(deduped.jobs);
     const notifs = Array.isArray(notifications) ? notifications : [];
     const unseenCount = notifs.filter(n => !n.seen).length;
+    // Split matched jobs into "still pending" (matched tab) and "CV submitted"
+    // (submitted tab) based on whether ANY contact at the job's company has
+    // cvSubmittedFor.jobId === job.id. The "submittedByMap" maps jobId →
+    // [contact, ...] so the submitted-tab renderer can label each row with
+    // the responsible contact(s).
+    const submittedByMap = _buildSubmittedByMap(deduped.jobs, companyContacts);
+    const submittedJobs = deduped.jobs.filter(j => submittedByMap.has(j.id));
+    const matchedJobs = deduped.jobs.filter(j => !submittedByMap.has(j.id));
     const finalize = () => {
       // Update tab counts
       const matchCount = document.getElementById('tab-matched-count');
       const rejCount = document.getElementById('tab-rejected-count');
+      const submitCount = document.getElementById('tab-submitted-count');
       const notifCount = document.getElementById('tab-notifications-count');
-      if (matchCount) matchCount.textContent = String(deduped.jobs.length);
+      if (matchCount) matchCount.textContent = String(matchedJobs.length);
       if (rejCount) rejCount.textContent = String((rejectedJobsCache || []).length);
+      if (submitCount) submitCount.textContent = String(submittedJobs.length);
       if (notifCount) {
         notifCount.textContent = String(unseenCount);
         notifCount.classList.toggle('has-unseen', unseenCount > 0);
@@ -988,8 +1251,10 @@ function loadAll() {
         renderRejected(rejectedJobsCache || []);
       } else if (currentTab === 'notifications') {
         renderNotifications(notifs);
+      } else if (currentTab === 'submitted') {
+        render(submittedJobs, companyContacts, blockedJobIds, { mode: 'submitted', submittedByMap });
       } else {
-        render(deduped.jobs, companyContacts, blockedJobIds);
+        render(matchedJobs, companyContacts, blockedJobIds, { mode: 'matched' });
       }
     };
     if (deduped.changed || backfilledCompanies) {
@@ -1017,8 +1282,22 @@ function renderRejected(rejectedJobs) {
     const rejTitleInner = jobLink
       ? `<a class="job-title-link" href="${escapeHtml(jobLink)}" target="_blank" title="פתח את המשרה בלינקדאין">${escapeHtml(r.title || '—')}</a>`
       : escapeHtml(r.title || '—');
+    // Same live-recompute treatment for the rejected tab.
+    const rejPostedLabel = _postedLabel(r);
+    const rejPostedCell = rejPostedLabel
+      ? `<td class="posted" title="${escapeHtml(rejPostedLabel)}${r.postedAt && r.postedAt !== rejPostedLabel ? ' (סריקה: ' + escapeHtml(r.postedAt) + ')' : ''}"><bdi>${escapeHtml(rejPostedLabel)}</bdi></td>`
+      : `<td class="posted posted-empty" title="LinkedIn לא הציג מתי המשרה הועלתה ברגע הסריקה">—</td>`;
+    // Company cell — if we captured a companyLink during scan, render the
+    // company name as a hyperlink to the LinkedIn company page (matches the
+    // matched-jobs tab so behavior is consistent).
+    const rejCompanyText = r.company
+      ? (r.companyLink
+        ? `<a href="${escapeHtml(r.companyLink)}" target="_blank" title="עמוד החברה">${escapeHtml(r.company)}</a>`
+        : escapeHtml(r.company))
+      : '—';
     tr.innerHTML = `
-      <td class="company">${escapeHtml(r.company || '—')}</td>
+      <td class="company">${rejCompanyText}</td>
+      ${rejPostedCell}
       <td class="title">${rejTitleInner}</td>
       <td class="rejection-reason"><bdi>${escapeHtml(r.reasoning || '—')}</bdi></td>
       <td class="row-actions">
@@ -1075,6 +1354,7 @@ async function reEvaluateRejectedJob(key) {
           companyLink: entry.companyLink || '',
           description: entry.description,
           link: entry.link || (entry.jobId && /^\d+$/.test(String(entry.jobId)) ? `https://www.linkedin.com/jobs/view/${entry.jobId}/` : ''),
+          postedAt: entry.postedAt || '',
           score: result.score,
           verdict,
           savedAt: new Date().toISOString(),
@@ -1389,10 +1669,18 @@ function guessCompanyFromText(description, title) {
   return '';
 }
 
-function render(jobs, contactsByCompany, blockedJobIds) {
+function render(jobs, contactsByCompany, blockedJobIds, opts) {
   tbody.innerHTML = '';
+  const mode = (opts && opts.mode) || 'matched';
+  const submittedByMap = (opts && opts.submittedByMap) || null;
   const blockedCount = (blockedJobIds || []).length;
-  counter.textContent = `סה"כ ${jobs.length} משרות שמורות` + (blockedCount ? ` · ${blockedCount} חסומות` : '');
+  if (mode === 'submitted') {
+    counter.textContent = `סה"כ ${jobs.length} משרות שהוגשו אליהן קו"ח`;
+    if (emptyState) emptyState.textContent = 'עוד לא הוגשו קורות חיים. לחץ "קו"ח הוגשו" באיש קשר כדי להעביר משרה לכאן.';
+  } else {
+    counter.textContent = `סה"כ ${jobs.length} משרות שמורות` + (blockedCount ? ` · ${blockedCount} חסומות` : '');
+    if (emptyState) emptyState.textContent = 'אין משרות שמורות עדיין. כשהתוסף יזהה משרה מתאימה היא תיווסף לכאן אוטומטית.';
+  }
   emptyState.hidden = jobs.length > 0;
 
   for (const job of jobs) {
@@ -1412,7 +1700,7 @@ function render(jobs, contactsByCompany, blockedJobIds) {
     `;
 
     const contactsBtn = company
-      ? `<button class="contacts-toggle" data-company="${escapeHtml(company)}">${contacts.length ? `👥 ${contacts.length}` : '+ הוספה'}</button>`
+      ? `<button class="contacts-toggle" data-job-id="${escapeHtml(job.id)}" data-company="${escapeHtml(company)}">${contacts.length ? `👥 ${contacts.length}` : '+ הוספה'}</button>`
       : '<span class="contacts-disabled" title="הוסף שם חברה תחילה">—</span>';
 
     tr.dataset.jobId = job.id;
@@ -1420,8 +1708,12 @@ function render(jobs, contactsByCompany, blockedJobIds) {
     const hasAi = !!(ai && (ai.yearsRequired || (ai.technologies && ai.technologies.length) || ai.roleSummary || ai.personalNotes));
     const canSummarize = !!(job.description && job.description.length > 50);
     const slug = isRealCompanyUrl(job.companyLink) ? extractCompanySlug(job.companyLink) : null;
+    const currentAutoCount = autoConnectCounts.get(job.id) || 1;
+    const autoCountOptions = [1,2,3,4,5,6,7,8,9,10].map(n =>
+      `<option value="${n}" ${n === currentAutoCount ? 'selected' : ''}>${n}</option>`
+    ).join('');
     const autoBtn = slug
-      ? `<input type="number" class="row-autoconnect-count" min="1" max="20" value="1" title="כמה חיבורים לשלוח ברצף">
+      ? `<select class="row-autoconnect-count" data-job-id="${escapeHtml(job.id)}" title="כמה חיבורים לשלוח ברצף">${autoCountOptions}</select>
          <button class="row-autoconnect" data-id="${escapeHtml(job.id)}" data-slug="${escapeHtml(slug)}" data-company="${escapeHtml(job.company || '')}" title="פתח את עמוד העובדים ושלח חיבורים לפי המספר שמשמאל">🤝</button>`
       : `<button class="row-autoconnect" disabled title="אין URL ישיר לעמוד החברה — אי אפשר לחבר אוטומטית">🤝</button>`;
     const mutualBtn = slug
@@ -1438,10 +1730,30 @@ function render(jobs, contactsByCompany, blockedJobIds) {
     const summaryChevron = hasAi
       ? ` <button class="title-summary-toggle clickable-summary" data-job-id="${escapeHtml(job.id)}" title="הצג סיכום AI" type="button">▼</button>`
       : '';
+    // Posted-time label is re-computed on every render via postedAtTs so it
+    // stays fresh ("8 hours ago" → "9 hours ago" after an hour without a re-scan).
+    const postedLabel = _postedLabel(job);
+    const postedCell = postedLabel
+      ? `<td class="posted" title="${escapeHtml(postedLabel)}${job.postedAt && job.postedAt !== postedLabel ? ' (סריקה: ' + escapeHtml(job.postedAt) + ')' : ''}"><bdi>${escapeHtml(postedLabel)}</bdi></td>`
+      : `<td class="posted posted-empty" title="LinkedIn לא הציג מתי המשרה הועלתה ברגע הסריקה">—</td>`;
+    // Submitted-tab extra column: list of contact names whose "קו"ח הוגשו"
+    // pill was toggled for THIS job (job.id matches contact.cvSubmittedFor.jobId).
+    let submittedByCell = '';
+    if (mode === 'submitted' && submittedByMap) {
+      const list = submittedByMap.get(job.id) || [];
+      const names = list.map(s => escapeHtml(s.contactName || '?')).join(', ');
+      const latestDate = list
+        .map(s => s.date && new Date(s.date).getTime() || 0)
+        .sort((a, b) => b - a)[0] || 0;
+      const dateLabel = latestDate ? `<div class="submitted-by-date">${escapeHtml(formatStatusDate(new Date(latestDate).toISOString()))}</div>` : '';
+      submittedByCell = `<td class="submitted-by"><bdi>${names || '—'}</bdi>${dateLabel}</td>`;
+    }
     tr.innerHTML = `
       <td class="company">${companyCell}</td>
+      ${postedCell}
       <td class="title">${titleInner}${summaryChevron}</td>
       <td class="contacts-cell">${contactsBtn}</td>
+      ${submittedByCell}
       <td class="row-actions">
         <!-- "🤖🔄 הערך מחדש" is rejected-tab only — for matched jobs the AI
              summary already reflects the latest profile, no need to re-run. -->
@@ -1460,7 +1772,7 @@ function render(jobs, contactsByCompany, blockedJobIds) {
         ? ai.technologies.map(t => `<span class="tech-chip" dir="ltr">${escapeHtml(t)}</span>`).join(' ')
         : '<span class="summary-empty">— לא זוהו —</span>';
       summaryTr.innerHTML = `
-        <td colspan="4">
+        <td colspan="${mode === 'submitted' ? 6 : 5}">
           <div class="summary-panel">
             <div class="summary-field"><strong>שנות ניסיון:</strong> ${escapeHtml(ai.yearsRequired || '— לא צוין —')}</div>
             <div class="summary-field"><strong>טכנולוגיות:</strong> ${techs}</div>
@@ -1482,31 +1794,57 @@ function render(jobs, contactsByCompany, blockedJobIds) {
     if (company) {
       const expandedTr = document.createElement('tr');
       expandedTr.className = 'expanded-row';
+      expandedTr.dataset.jobId = job.id;
       expandedTr.dataset.company = company;
+      // Sort contacts so the most-engaged surface first:
+      //   1. by message-history count desc (cross-company aggregated)
+      //   2. then connectAccepted contacts
+      //   3. then connectSent-only (pending invitations)
+      // _sortedContactIndices returns ORIGINAL indices so click handlers /
+      // storage lookups (which key by index) keep working.
+      const orderedIdx = _sortedContactIndices(contacts, contactsByCompany);
       const contactsHtml = contacts.length
-        ? contacts.map((c, i) => {
+        ? orderedIdx.map(i => {
+          const c = contacts[i];
           normalizeContact(c);
-          const pills = STATUS_KEYS.map(key => {
+          const renderPill = (key) => {
             const dateStr = c.statusDates && c.statusDates[key] ? formatStatusDateForKey(key, c.statusDates[key]) : '';
+            // cvSubmitted is per-(contact,job): visually "active" only under
+            // the specific job whose ID matches cvSubmittedFor.jobId. The
+            // other pills are per-contact booleans (active everywhere when
+            // set).
+            const active = (key === 'cvSubmitted')
+              ? (c.status.cvSubmitted && c.cvSubmittedFor && c.cvSubmittedFor.jobId === job.id)
+              : !!c.status[key];
             return `
               <div class="status-cell">
                 <div class="status-date">${escapeHtml(dateStr)}</div>
-                <button class="status-pill ${key} ${c.status[key] ? 'active' : ''}"
+                <button class="status-pill ${key} ${active ? 'active' : ''}"
                         data-company="${escapeHtml(company)}"
                         data-index="${i}"
                         data-status="${key}"
+                        data-job-id="${escapeHtml(job.id)}"
+                        data-job-title="${escapeHtml(job.title || '')}"
                         title="${STATUS_LABELS[key]}">
-                  ${c.status[key] ? '✓ ' : ''}${STATUS_LABELS[key]}
+                  ${active ? '✓ ' : ''}${STATUS_LABELS[key]}
                 </button>
               </div>
             `;
-          }).join('');
+          };
+          // Pills order intentionally splits around the history button so the
+          // RTL row reads: connectSent → connectAccepted → היסטוריית הודעות → cvSubmitted.
+          const pillsBeforeHistory = ['connectSent', 'connectAccepted']
+            .filter(k => STATUS_KEYS.includes(k))
+            .map(renderPill).join('');
+          const pillsAfterHistory = STATUS_KEYS
+            .filter(k => k !== 'connectSent' && k !== 'connectAccepted')
+            .map(renderPill).join('');
           const photoHtml = c.photoUrl
             ? `<img class="contact-photo" src="${escapeHtml(c.photoUrl)}" alt="" referrerpolicy="no-referrer" onerror="this.style.display='none'">`
             : `<span class="contact-photo contact-photo-placeholder">👤</span>`;
           const canMessage = !!(c.status.connectAccepted && c.profileUrl);
           const sendMsgBtn = canMessage
-            ? `<button class="contact-send-msg" data-profile="${escapeHtml(c.profileUrl)}" data-name="${escapeHtml(c.name)}" title="פתח את פרופיל ${escapeHtml(c.name)} ב-LinkedIn כדי לשלוח הודעה">💬 הודעה</button>`
+            ? `<button class="contact-send-msg" data-profile="${escapeHtml(c.profileUrl)}" data-name="${escapeHtml(c.name)}" data-company="${escapeHtml(company)}" data-index="${i}" title="פתח את תיבת ההודעה של ${escapeHtml(c.name)} ב-LinkedIn${c.draftMessage ? ' עם הטיוטה השמורה' : ''} — לחיצה על Send לבחירתך">💬 הודעה${c.draftMessage ? ' ✏️' : ''}</button>`
             : `<button class="contact-send-msg" disabled title="${c.status.connectAccepted ? 'אין URL פרופיל לאיש קשר זה' : 'אפשרי רק כשאיש הקשר אישר את החיבור'}">💬 הודעה</button>`;
           // Name → clickable link to LinkedIn profile (if URL exists). Falls
           // back to plain span when there's no profileUrl (rare manual entries).
@@ -1526,6 +1864,24 @@ function render(jobs, contactsByCompany, blockedJobIds) {
                <button class="contact-restore" data-company="${escapeHtml(company)}" data-index="${i}" title="בטל את הדחייה — יוצע שוב ב-/refresh">↶ שחזר</button>`
             : '';
           const skipBadge = ''; // skip flow removed; legacy fields stay in storage but aren't surfaced
+          // Iteration 17 — message-history button + panel.
+          // Aggregates across ALL companies (matched by profileUrl), so when
+          // the same person was added under multiple companies, the user sees
+          // every past interaction in one place.
+          const history = _collectMessageHistory(c, contactsByCompany);
+          const historyKey = company + '::' + i;
+          const historyOpen = expandedMessageHistories.has(historyKey);
+          const historyBtn = `
+            <button class="message-history-btn ${history.length ? 'has-history' : ''} ${historyOpen ? 'open' : ''}"
+                    data-company="${escapeHtml(company)}"
+                    data-index="${i}"
+                    title="היסטוריית הודעות (sent + received) — כולל היסטוריה מהפרופיל הזה בחברות אחרות">
+              💬 היסטוריית הודעות${history.length ? ' (' + history.length + ')' : ''}
+            </button>
+          `;
+          // Always render the panel, but hide via inline style when closed —
+          // this keeps the toggle cheap (no full re-render needed).
+          const historyPanelHtml = _renderMessageHistoryPanelHTML(history);
           return `
             <div class="contact-item ${c.status.connectSent ? 'connect-sent' : ''} ${rejectedClass}" data-company="${escapeHtml(company)}" data-contact-index="${i}">
               <div class="contact-row1">
@@ -1539,16 +1895,18 @@ function render(jobs, contactsByCompany, blockedJobIds) {
                 ${sendMsgBtn}
                 <button class="contact-draft-msg" data-company="${escapeHtml(company)}" data-index="${i}" title="הכן הודעה אישית למשרה זו (משתמש ב-AI)">✉️</button>
                 <button class="contact-edit-url" data-company="${escapeHtml(company)}" data-index="${i}" title="${c.profileUrl ? 'ערוך URL פרופיל (קיים)' : 'הוסף URL פרופיל'}">${c.profileUrl ? '🔗' : '🔗⃠'}</button>
+                <button class="contact-block-company" data-company="${escapeHtml(company)}" data-index="${i}" title="כבר לא ב-${escapeHtml(company)}: הסר מהחברה הזו וגם תמנע מהוספה אוטומטית למשרות עתידיות באותה חברה">🚷</button>
                 <button class="contact-delete" data-company="${escapeHtml(company)}" data-index="${i}" title="מחק איש קשר">×</button>
               </div>
-              <div class="contact-row2 status-row">${pills}</div>
+              <div class="contact-row2 status-row">${pillsBeforeHistory}${historyBtn}${pillsAfterHistory}</div>
+              <div class="message-history-panel-wrap" data-history-key="${escapeHtml(historyKey)}" ${historyOpen ? '' : 'hidden'}>${historyPanelHtml}</div>
             </div>
           `;
         }).join('')
         : '<div class="contacts-empty">לא הוספת עדיין אנשי קשר לחברה זו</div>';
 
       expandedTr.innerHTML = `
-        <td colspan="4">
+        <td colspan="${mode === 'submitted' ? 6 : 5}">
           <div class="contacts-panel">
             <div class="contacts-top-actions">
               ${autoBtn}
@@ -1564,7 +1922,7 @@ function render(jobs, contactsByCompany, blockedJobIds) {
                       title="מנקה לכל אנשי הקשר בחברה זו את: טיוטות שמורות (draftMessage), דחיות (📛 נדחה), דילוגים (⏭ דולג). השמות, התמונות, וסטטוסי החיבור נשמרים.">🧹 אפס מצב</button>
               <span class="contacts-refresh-status" data-company="${escapeHtml(company)}"></span>
             </div>
-            <form class="add-contact-form" data-company="${escapeHtml(company)}">
+            <form class="add-contact-form" data-job-id="${escapeHtml(job.id)}" data-company="${escapeHtml(company)}">
               <input type="text" placeholder="שם איש קשר חדש" required maxlength="80">
               <button type="submit">הוסף</button>
             </form>
@@ -1579,8 +1937,10 @@ function render(jobs, contactsByCompany, blockedJobIds) {
 }
 
 function applyExpanded() {
+  // expandedCompanies stores JOB IDs (despite the legacy name) — see the Set
+  // declaration. This makes the contacts panel per-job, not per-company.
   tbody.querySelectorAll('.expanded-row').forEach(row => {
-    row.style.display = expandedCompanies.has(row.dataset.company) ? '' : 'none';
+    row.style.display = expandedCompanies.has(row.dataset.jobId) ? '' : 'none';
   });
   tbody.querySelectorAll('.summary-row').forEach(row => {
     row.style.display = expandedSummaries.has(row.dataset.jobId) ? '' : 'none';
@@ -1675,22 +2035,53 @@ function addContact(company, name) {
   });
 }
 
-function toggleStatus(company, index, statusKey) {
+function toggleStatus(company, index, statusKey, ctx) {
   chrome.storage.local.get({ companyContacts: {} }, ({ companyContacts }) => {
     const list = companyContacts[company];
     if (!list || !list[index]) return;
     normalizeContact(list[index]);
-    const newVal = !list[index].status[statusKey];
-    list[index].status[statusKey] = newVal;
-    if (!list[index].statusDates) list[index].statusDates = {};
+    const contact = list[index];
+
+    // SPECIAL cvSubmitted handling — the pill is per-job (active iff
+    // cvSubmittedFor.jobId === this job). Clicking the pill from a DIFFERENT
+    // job's view should redirect the submission to THIS job, not toggle off.
+    if (statusKey === 'cvSubmitted' && ctx && ctx.jobId) {
+      const wasActiveForThisJob = !!(contact.status.cvSubmitted
+        && contact.cvSubmittedFor
+        && contact.cvSubmittedFor.jobId === ctx.jobId);
+      if (wasActiveForThisJob) {
+        // Toggle OFF — clear submission entirely.
+        contact.status.cvSubmitted = false;
+        if (!contact.statusDates) contact.statusDates = {};
+        contact.statusDates.cvSubmitted = null;
+        delete contact.cvSubmittedFor;
+      } else {
+        // Toggle ON for this job (overwrites a prior submission, if any).
+        contact.status.cvSubmitted = true;
+        if (!contact.statusDates) contact.statusDates = {};
+        contact.statusDates.cvSubmitted = new Date().toISOString();
+        contact.cvSubmittedFor = {
+          jobId: ctx.jobId,
+          jobTitle: (ctx.jobTitle || ''),
+          date: new Date().toISOString()
+        };
+      }
+      chrome.storage.local.set({ companyContacts });
+      return;
+    }
+
+    // Generic toggle for other status keys (connectSent, connectAccepted).
+    const newVal = !contact.status[statusKey];
+    contact.status[statusKey] = newVal;
+    if (!contact.statusDates) contact.statusDates = {};
     if (newVal) {
       // Only set the date the first time it activates — don't overwrite an existing detection
-      if (!list[index].statusDates[statusKey]) {
-        list[index].statusDates[statusKey] = new Date().toISOString();
+      if (!contact.statusDates[statusKey]) {
+        contact.statusDates[statusKey] = new Date().toISOString();
       }
     } else {
       // Turning off — clear the date too so it disappears from the UI
-      list[index].statusDates[statusKey] = null;
+      contact.statusDates[statusKey] = null;
     }
     chrome.storage.local.set({ companyContacts });
   });
@@ -1704,6 +2095,40 @@ function deleteContact(company, index) {
       if (list.length === 0) delete companyContacts[company];
       chrome.storage.local.set({ companyContacts });
     }
+  });
+}
+
+// Remove a contact from a company AND remember the block so future auto-add
+// flows (mutual-connections scan, /refresh's auto-attach) skip this person
+// at this company. Used when you learn the contact no longer works there.
+function blockContactFromCompany(company, index) {
+  chrome.storage.local.get({
+    companyContacts: {}, blockedContactsByCompany: {}
+  }, ({ companyContacts, blockedContactsByCompany }) => {
+    const list = companyContacts[company];
+    if (!list || !list[index]) return;
+    const contact = list[index];
+    const blockKey = _contactBlockKey(contact);
+    if (!blockKey) {
+      alert(`אין URL פרופיל או שם שמורים לאיש הקשר הזה — אי אפשר ליצור חסימה יציבה.`);
+      return;
+    }
+    const confirmMsg = `להסיר את "${contact.name}" מהחברה "${company}" ולמנוע ממנו/ה להתווסף אוטומטית בעתיד?\n\n` +
+      `(לא יחסום אותו/ה ב-LinkedIn — רק יסיר מהרשימה כאן וימנע הוספה אוטומטית במידה ויופיע בסריקת חיבורים עתידית.)`;
+    if (!confirm(confirmMsg)) return;
+
+    // Add to per-company block list.
+    if (!blockedContactsByCompany[company]) blockedContactsByCompany[company] = [];
+    if (!blockedContactsByCompany[company].includes(blockKey)) {
+      blockedContactsByCompany[company].push(blockKey);
+    }
+    // Remove from active contacts list.
+    list.splice(index, 1);
+    if (list.length === 0) delete companyContacts[company];
+
+    chrome.storage.local.set({ companyContacts, blockedContactsByCompany }, () => {
+      console.log('[LJM popup] blocked', blockKey, 'from', company);
+    });
   });
 }
 
@@ -2078,7 +2503,7 @@ function exportCSV() {
       alert('אין משרות לייצוא');
       return;
     }
-    const headers = ['Company', 'CompanyLink', 'Title', 'JobLink', 'Score', 'Verdict', 'SavedAt', 'Contacts'];
+    const headers = ['Company', 'CompanyLink', 'Title', 'JobLink', 'PostedAgo', 'Score', 'Verdict', 'SavedAt', 'Contacts'];
     const rows = savedJobs.map(j => {
       const contacts = (j.company && companyContacts[j.company]) || [];
       const contactsStr = contacts.map(c => {
@@ -2092,6 +2517,7 @@ function exportCSV() {
         j.companyLink || '',
         j.title || '',
         j.link || '',
+        _postedLabel(j),
         j.score,
         j.verdict,
         j.savedAt,
@@ -2179,15 +2605,22 @@ tbody.addEventListener('click', (e) => {
     return;
   }
   if (t.matches('.contacts-toggle')) {
-    const company = t.dataset.company;
-    if (expandedCompanies.has(company)) expandedCompanies.delete(company);
-    else expandedCompanies.add(company);
+    // Per-job (not per-company) since two jobs at the same company would
+    // otherwise share one expanded state and toggle together.
+    const jobId = t.dataset.jobId;
+    if (!jobId) return;
+    if (expandedCompanies.has(jobId)) expandedCompanies.delete(jobId);
+    else expandedCompanies.add(jobId);
     applyExpanded();
     savePopupUiState();
     return;
   }
   if (t.matches('.contact-delete')) {
     deleteContact(t.dataset.company, parseInt(t.dataset.index));
+    return;
+  }
+  if (t.matches('.contact-block-company')) {
+    blockContactFromCompany(t.dataset.company, parseInt(t.dataset.index));
     return;
   }
   if (t.matches('.contact-edit-url')) {
@@ -2265,45 +2698,75 @@ tbody.addEventListener('click', (e) => {
     if (!profileUrl) return;
     const fullUrl = profileUrl.startsWith('http') ? profileUrl : 'https://www.linkedin.com' + profileUrl;
     const contactName = t.dataset.name || '';
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs && tabs[0];
-      const isOnLinkedIn = tab && tab.id != null && tab.url && /linkedin\.com/i.test(tab.url);
+    const companyKey = t.dataset.company || '';
+    const contactIndex = t.dataset.index != null ? parseInt(t.dataset.index, 10) : -1;
 
-      const fallbackNavigate = () => {
-        // Always open a NEW tab on fallback (never navigate the current LinkedIn tab),
-        // so the user's console logs on the original tab are preserved for debugging.
-        chrome.storage.local.set({
-          pendingMessageOpen: { profileUrl: fullUrl, contactName, ts: Date.now() }
-        }, () => {
-          window.open(fullUrl, '_blank');
-        });
+    // Load the saved draft for this contact + the most-relevant saved job at
+    // this company (so we can tag the future messageHistory entry with the
+    // job context). The user only needs to click Send in LinkedIn.
+    chrome.storage.local.get({ companyContacts: {}, savedJobs: [] }, ({ companyContacts, savedJobs }) => {
+      const list = companyContacts[companyKey] || [];
+      const contact = contactIndex >= 0 ? list[contactIndex] : null;
+      const messageBody = (contact && typeof contact.draftMessage === 'string')
+        ? contact.draftMessage.trim() : '';
+      const relevantJob = pickRelevantJob(companyKey, savedJobs);
+      const markOnSend = {
+        company: companyKey,
+        contactIndex,
+        jobId: relevantJob ? relevantJob.id : null,
+        jobTitle: relevantJob ? relevantJob.title : null
       };
 
-      if (!isOnLinkedIn) {
-        // Not on LinkedIn — open new tab; intent picks up there.
-        fallbackNavigate();
-        return;
-      }
-      // On a LinkedIn tab — ask the content script to open the widget in-place.
-      // Use frameId: 0 to target the top frame only (avoids racing iframe responses).
-      chrome.tabs.sendMessage(tab.id, {
-        type: 'OPEN_MESSAGING_WIDGET',
-        contactName,
-        profileUrl: fullUrl
-      }, { frameId: 0 }, (response) => {
-        if (chrome.runtime.lastError || !response || !response.ok) {
-          console.warn('[LJM popup] in-place message-open failed, falling back:',
-            chrome.runtime.lastError && chrome.runtime.lastError.message, response);
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const tab = tabs && tabs[0];
+        const isOnLinkedIn = tab && tab.id != null && tab.url && /linkedin\.com/i.test(tab.url);
+
+        const fallbackNavigate = () => {
+          // Always open a NEW tab on fallback (never navigate the current LinkedIn tab),
+          // so the user's console logs on the original tab are preserved for debugging.
+          chrome.storage.local.set({
+            pendingMessageOpen: { profileUrl: fullUrl, contactName, messageBody, skipSendClick: true, markOnSend, ts: Date.now() }
+          }, () => {
+            window.open(fullUrl, '_blank');
+          });
+        };
+
+        if (!isOnLinkedIn) {
+          // Not on LinkedIn — open new tab; intent picks up there.
           fallbackNavigate();
-        } else {
-          console.log('[LJM popup] in-place message-open succeeded');
+          return;
         }
+        // On a LinkedIn tab — ask the content script to open the widget in-place
+        // AND pre-fill the message body (without clicking Send — that's the
+        // user's call). Pass markOnSend so content.js can append a
+        // messageHistory entry the moment the user actually clicks Send.
+        chrome.tabs.sendMessage(tab.id, {
+          type: 'OPEN_MESSAGING_WIDGET',
+          contactName,
+          profileUrl: fullUrl,
+          messageBody,
+          skipSendClick: true,
+          markOnSend
+        }, { frameId: 0 }, (response) => {
+          if (chrome.runtime.lastError || !response || !response.ok) {
+            console.warn('[LJM popup] in-place message-open failed, falling back:',
+              chrome.runtime.lastError && chrome.runtime.lastError.message, response);
+            fallbackNavigate();
+          } else {
+            console.log('[LJM popup] in-place message-open succeeded',
+              messageBody ? '(body pre-filled, ' + messageBody.length + ' chars)' : '(no draft)');
+          }
+        });
       });
     });
     return;
   }
   if (t.matches('.contact-draft-msg')) {
     onDraftMessageClick(t.dataset.company, parseInt(t.dataset.index));
+    return;
+  }
+  if (t.matches('.message-history-btn')) {
+    onMessageHistoryToggle(t.dataset.company, parseInt(t.dataset.index));
     return;
   }
   if (t.matches('.draft-msg-copy')) {
@@ -2343,7 +2806,10 @@ tbody.addEventListener('click', (e) => {
     return;
   }
   if (t.matches('.status-pill')) {
-    toggleStatus(t.dataset.company, parseInt(t.dataset.index), t.dataset.status);
+    toggleStatus(t.dataset.company, parseInt(t.dataset.index), t.dataset.status, {
+      jobId: t.dataset.jobId || null,
+      jobTitle: t.dataset.jobTitle || null
+    });
     return;
   }
   if (t.matches('.row-delete')) {
@@ -2355,10 +2821,11 @@ tbody.addEventListener('click', (e) => {
     return;
   }
   if (t.matches('.row-autoconnect') && !t.disabled) {
-    // Read the per-row count input (immediate left sibling, since input is rendered
-    // before the button in the same cell).
+    // Read the per-row count select (immediate sibling). The same class
+    // worked for both <input type="number"> and the new <select> — .value
+    // returns the chosen option's string, parseInt handles it.
     const countInput = t.parentElement && t.parentElement.querySelector('.row-autoconnect-count');
-    const count = Math.max(1, Math.min(20, parseInt(countInput && countInput.value, 10) || 1));
+    const count = Math.max(1, Math.min(10, parseInt(countInput && countInput.value, 10) || 1));
     onAutoConnectClick(t.dataset.id, t.dataset.slug, t.dataset.company, count);
     return;
   }
@@ -2380,14 +2847,27 @@ tbody.addEventListener('click', (e) => {
   }
 });
 
+// Persist the auto-connect count selection in memory so it survives the
+// re-renders triggered by chrome.storage.onChanged.
+tbody.addEventListener('change', (e) => {
+  if (e.target.matches('.row-autoconnect-count')) {
+    const jobId = e.target.dataset.jobId;
+    const n = parseInt(e.target.value, 10) || 1;
+    if (jobId) autoConnectCounts.set(jobId, Math.max(1, Math.min(10, n)));
+  }
+});
+
 tbody.addEventListener('submit', (e) => {
   if (e.target.matches('.add-contact-form')) {
     e.preventDefault();
     const company = e.target.dataset.company;
+    const jobId = e.target.dataset.jobId;
     const input = e.target.querySelector('input');
     const name = input.value.trim();
     if (name) {
-      expandedCompanies.add(company);
+      // expandedCompanies stores jobIds (per-job expansion). Keep THIS job
+      // open after the add-contact form re-renders.
+      if (jobId) expandedCompanies.add(jobId);
       addContact(company, name);
       input.value = '';
     }
@@ -2457,64 +2937,6 @@ if (refreshNotifBtn) refreshNotifBtn.addEventListener('click', async () => {
   }
 });
 
-// Global "refresh all contacts" — routes through the background service worker
-// so the work survives popup closure. The worker opens the connections page,
-// waits for analyzeConnections to mark new acceptances, closes the tab, and
-// returns a per-company diff.
-const refreshAllBtn = document.getElementById('refresh-all-contacts-btn');
-if (refreshAllBtn) refreshAllBtn.addEventListener('click', async () => {
-  refreshAllBtn.disabled = true;
-  const original = refreshAllBtn.textContent;
-  refreshAllBtn.textContent = '⏳ סורק…';
-  try {
-    const result = await new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage({ type: 'REFRESH_ALL_CONTACTS' }, (resp) => {
-        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve(resp);
-      });
-    });
-    if (!result || !result.ok) {
-      alert('שגיאה בריענון: ' + ((result && result.error) || 'unknown'));
-      return;
-    }
-    // Phase 1 (per-contact verification) summary — surface the count of
-    // profiles we just checked and how many newly-accepted contacts the
-    // verification surfaced. Helps the user see what happened even when no
-    // bubble was picked for Phase 2.
-    const v = result.verifyStats;
-    let verifyLine = '';
-    if (v && v.checked > 0) {
-      const newly = v.newlyAccepted && v.newlyAccepted.length;
-      const remain = v.remainingUnconfirmed || 0;
-      verifyLine = `🔍 בדקתי ${v.checked} פרופילים`;
-      if (newly > 0) {
-        verifyLine += ` · ${newly} אישרו חיבור חדש:\n`;
-        verifyLine += v.newlyAccepted.map(x => `  • ${x.name} (${x.company})`).join('\n');
-      }
-      if (remain > 0) {
-        verifyLine += `\n\n(נותרו ${remain} פרופילים לבדיקה — לחץ שוב אחר כך)`;
-      }
-      verifyLine += '\n\n';
-    }
-    if (!result.picked) {
-      alert(verifyLine + '✓ אין החזרות חדשות ואין חיבורים בלי הודעה.');
-    } else {
-      const remainText = result.remainingCount > 0
-        ? `\n\nנותרו ${result.remainingCount} מועמדים נוספים שלא טופלו. לחץ "🔄 רענן חיבורים" שוב אחרי שתחליט על ההצעה בטלגרם.`
-        : '';
-      const header = result.pickType === 'followup'
-        ? `📨 תזכורת: ${result.picked.name} מ-${result.picked.company} אישר/ה בעבר את החיבור אבל לא נשלחה הודעה!`
-        : `✓ ${result.picked.name} מ-${result.picked.company} אישר/ה את החיבור!`;
-      alert(`${verifyLine}${header}\nהצעת הודעה נשלחה לטלגרם.${remainText}`);
-    }
-  } catch (e) {
-    alert('שגיאה: ' + e.message);
-  } finally {
-    refreshAllBtn.disabled = false;
-    refreshAllBtn.textContent = original;
-  }
-});
-
 chrome.storage.onChanged.addListener(changes => {
   if (changes.savedJobs || changes.companyContacts || changes.blockedJobIds ||
       changes.rejectedJobsCache || changes.notifications) loadAll();
@@ -2546,9 +2968,12 @@ function autoAddMutualConns(result) {
     return;
   }
 
-  chrome.storage.local.get({ companyContacts: {} }, ({ companyContacts }) => {
+  chrome.storage.local.get({
+    companyContacts: {}, blockedContactsByCompany: {}
+  }, ({ companyContacts, blockedContactsByCompany }) => {
     if (!companyContacts[company]) companyContacts[company] = [];
-    let added = 0, skipped = 0;
+    const blockedSet = new Set(blockedContactsByCompany[company] || []);
+    let added = 0, skipped = 0, blocked = 0;
     const now = new Date().toISOString();
     for (const c of candidates) {
       if (!c || !c.name) continue;
@@ -2556,6 +2981,9 @@ function autoAddMutualConns(result) {
       const exists = companyContacts[company].some(x =>
         (x.name || '').toLowerCase().trim() === targetName);
       if (exists) { skipped++; continue; }
+      // Per-company block list — user previously said this person no longer
+      // works here. Don't re-add automatically.
+      if (blockedSet.has(_contactBlockKey(c))) { blocked++; continue; }
       companyContacts[company].push({
         name: c.name,
         addedAt: now,
@@ -2571,9 +2999,10 @@ function autoAddMutualConns(result) {
       companyContacts,
       mutualConnsResult: null // clear so popup re-opens don't re-process
     });
-    console.log('[LJM popup] auto-added', added, 'skipped', skipped, 'to', company);
+    console.log('[LJM popup] auto-added', added, 'skipped', skipped, 'blocked', blocked, 'to', company);
     const lines = [`✓ ${added} חיבורים חדשים נוספו ל-${company}.`];
     if (skipped > 0) lines.push(`(${skipped} כבר היו רשומים — דולגתי עליהם.)`);
+    if (blocked > 0) lines.push(`(${blocked} מסומנים כלא ב-${company} — דולגתי עליהם.)`);
     alert(lines.join('\n'));
   });
 }

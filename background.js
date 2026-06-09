@@ -491,3 +491,4 @@ function chromeTabsUpdate(tabId, updateProps) {
     });
   });
 }
+

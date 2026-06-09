@@ -386,6 +386,53 @@ tr:hover .edit-company { opacity: 1; }
 .company-edit-input:focus { outline: none; }
 .contacts-disabled { color: #b0b0b0; font-size: 11px; }
 td.title { max-width: 220px; word-break: break-word; }
+
+/* "פורסם" column — when LinkedIn was scraped, this holds the relative posting
+   age ("2 weeks ago" / "לפני שבועיים" / "Reposted 3 days ago").
+   We allow wrapping so longer phrases ("Reposted 3 days ago" ~ 19 chars) lay
+   out on 2 lines inside the cell instead of overflowing into the title column.
+   `keep-all` + `overflow-wrap` make sure we never split a word like "Reposted"
+   or "weeks" — only between words. */
+td.posted {
+  font-size: 11px;
+  color: #555;
+  white-space: normal;
+  width: 1%;          /* shrink to fit content in a table layout */
+  min-width: 70px;    /* keep "1 week ago" on a single line */
+  max-width: 100px;
+  padding-left: 6px;
+  padding-right: 6px;
+  text-align: center;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+  line-height: 1.25;
+  vertical-align: middle;
+}
+td.posted.posted-empty { color: #b0b0b0; }
+
+/* "הוגש ע"י" column — only present in the submitted tab. Lists contact name(s)
+   whose "קו"ח הוגשו" pill activated this job into the tab. */
+td.submitted-by {
+  font-size: 12px;
+  color: #6b21a8;
+  padding-left: 8px;
+  padding-right: 8px;
+  max-width: 180px;
+  word-break: break-word;
+}
+.submitted-by-date {
+  color: #888;
+  font-size: 10px;
+  margin-top: 2px;
+}
+#jobs-thead th:nth-child(2) {
+  /* Match the narrow cell so the header doesn't fight the column for width. */
+  width: 1%;
+  min-width: 70px;
+  max-width: 100px;
+  white-space: nowrap;
+  font-size: 11px;
+}
 /* Job title is now a hyperlink to the LinkedIn job posting. */
 td.title .job-title-link {
   color: #0a66c2;
@@ -606,19 +653,20 @@ button.row-summarize:hover:not(:disabled) { background: #e8f0fc; }
 button.row-summarize:disabled { cursor: progress; opacity: 0.6; }
 
 .row-autoconnect-count {
-  width: 32px;
+  width: 40px;
   padding: 1px 2px;
   font-size: 11px;
   text-align: center;
   border: 1px solid #047857;
   border-radius: 4px;
   margin-inline-end: 2px;
-  -moz-appearance: textfield;
+  background: white;
+  color: #047857;
+  font-family: inherit;
+  cursor: pointer;
 }
-.row-autoconnect-count::-webkit-outer-spin-button,
-.row-autoconnect-count::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
+.row-autoconnect-count:hover {
+  background: #ecfdf5;
 }
 
 button.row-autoconnect {
@@ -1352,6 +1400,84 @@ span.contact-name { color: #1f2937; } /* unclickable fallback uses neutral color
   background: #f3e8ff; color: #6b21a8; border-color: #d8b4fe;
 }
 
+/* ============================================================
+   Message-history button + panel (Iteration 17)
+   ============================================================ */
+.message-history-btn {
+  background: #f3f4f6;
+  color: #555;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 2px 8px;
+  font-size: 10px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+  transition: all 0.12s;
+  margin-inline-start: 4px;
+}
+.message-history-btn:hover {
+  border-color: #9ca3af;
+  color: #111;
+}
+.message-history-btn.has-history {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #6ee7b7;
+  font-weight: 600;
+}
+.message-history-btn.open {
+  background: #d1fae5;
+  border-color: #047857;
+}
+
+.message-history-panel-wrap {
+  margin-top: 6px;
+}
+.message-history-panel {
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.message-history-empty {
+  color: #6b7280;
+  font-style: italic;
+  text-align: center;
+}
+.message-history-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 1.4;
+}
+.message-history-sent {
+  /* sent: blue-ish stripe to match the old messageSent pill */
+  border-inline-start: 3px solid #93c5fd;
+  padding-inline-start: 6px;
+}
+.message-history-recv {
+  /* received: green stripe to match the old messageReplied pill */
+  border-inline-start: 3px solid #86efac;
+  padding-inline-start: 6px;
+}
+.message-history-icon {
+  flex-shrink: 0;
+}
+.message-history-text {
+  color: #1f2937;
+  flex: 1;
+}
+.message-history-date {
+  color: #6b7280;
+  font-size: 10px;
+  margin-inline-start: 4px;
+}
+
 .contact-delete {
   background: transparent;
   color: #c53030;
@@ -1386,6 +1512,17 @@ button.contact-edit-url {
   cursor: pointer;
 }
 button.contact-edit-url:hover { background: #f0f0f0; }
+
+button.contact-block-company {
+  background: transparent;
+  border: 1px solid #b45309;
+  color: #b45309;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+button.contact-block-company:hover { background: #fef3c7; }
 
 button.contact-send-msg {
   background: #0a66c2;

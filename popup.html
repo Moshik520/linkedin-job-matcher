@@ -10,7 +10,6 @@
     <h1>משרות שמורות</h1>
     <div class="actions">
       <button id="refresh-notifications-btn" class="primary" title="סורק את עמוד החיבורים של LinkedIn ברקע: מסמן בטבלה אנשי קשר שאישרו חיבור, ומוסיף אותם להתראות. לא שולח בועות לטלגרם.">🔔 רענן</button>
-      <button id="refresh-all-contacts-btn" class="secondary" title="פותח את עמוד החיבורים של LinkedIn ברקע ומסמן את כל אנשי הקשר שאישרו חיבור בכל החברות + שולח בועת הצעה לטלגרם">🔄 רענן + טלגרם</button>
       <button id="export-btn" title="ייצוא ל-CSV">ייצוא CSV</button>
       <button id="clear-blocks-btn" class="secondary" title="הסר את כל החסימות">נקה חסימות</button>
       <button id="clear-btn" class="danger" title="מחק הכל">נקה הכל</button>
@@ -137,6 +136,7 @@
   <div id="tabs" class="tabs">
     <button class="tab-btn active" data-tab="matched">✓ מתאימות <span class="tab-count" id="tab-matched-count">0</span></button>
     <button class="tab-btn" data-tab="rejected">❌ נדחו ע"י AI <span class="tab-count" id="tab-rejected-count">0</span></button>
+    <button class="tab-btn" data-tab="submitted">📄 הוגשו ק"ח <span class="tab-count" id="tab-submitted-count">0</span></button>
     <button class="tab-btn" data-tab="notifications">🔔 התראות <span class="tab-count tab-count-unseen" id="tab-notifications-count">0</span></button>
   </div>
 

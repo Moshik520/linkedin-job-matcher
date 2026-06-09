@@ -167,18 +167,261 @@ const EXPERIENCE_PATTERNS_BAD = [
   /\bמעל\s*[2-9]\s*שנים\b/
 ];
 
-function findFirstText(selectors, root) {
+function findFirstText(selectors, root, filter) {
   for (const sel of selectors) {
     try {
       const el = root.querySelector(sel);
       if (el && el.innerText && el.innerText.trim()) {
-        console.log('[LJM] matched selector:', sel);
-        return el.innerText.trim();
+        const raw = el.innerText.trim();
+        // Optional filter — used for company name extraction to skip
+        // elements that captured the wrong text (e.g. an "About the company"
+        // section heading concatenated below the real name).
+        const out = filter ? filter(raw) : raw;
+        if (out) {
+          console.log('[LJM] matched selector:', sel);
+          return out;
+        }
+        // Selector matched but filter rejected the content — keep looking.
       }
     } catch (e) {
       console.warn('[LJM] bad selector', sel, e);
     }
   }
+  return '';
+}
+
+// Pulls a clean company name out of an innerText blob. LinkedIn's redesigned
+// UI sometimes lets `[class*="company-name"]` match a container that includes
+// the wrong text — e.g. "Tenable\nWho is Tenable?\n..." or a job-description
+// section heading like "What You'll Bring". We pick the first non-trivial
+// line that isn't a section heading, isn't widget chrome, and isn't
+// description-length.
+function _cleanCompanyName(raw) {
+  if (!raw) return '';
+  const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    // Skip "About the company" / "Who is X?" section headings.
+    if (/^(Who\s+is\b|About\s+(the\s+)?company\b|About\s+us\b|Our\s+(story|company)\b|מי\s+הם\b|אודות\b|על\s+החברה\b)/i.test(line)) continue;
+    // Skip job-description section headings — very common false positives.
+    if (/^(What\b|Why\b|How\b|When\b|Where\b|Which\b)/i.test(line)) continue;
+    if (/^(Responsibilities|Requirements|Qualifications|Benefits|Skills|Experience|Description|Job\s+description|Role|Position|Overview|We\b|You\b|The\s+role\b)/i.test(line)) continue;
+    // "You'll" / "You will" / "we are" are strong signals this is description text.
+    if (/\b(you['’]ll|you\s+will|we\s+are|we['’]re)\b/i.test(line)) continue;
+    // Widget chrome — followers / employees / "Follow" button text.
+    if (/^\d+[\d,+]*\s*(followers|employees|עוקבים|עובדים)\b/i.test(line)) continue;
+    if (/^(Follow|עקוב|See more|Show more)\b/i.test(line)) continue;
+    // Real company names are rarely > 60 chars.
+    if (line.length > 60) continue;
+    // Strip recruiter ATS suffixes appended after the legal-form clause, e.g.
+    // "WorldQuant, LLC-newtonsoftware" → "WorldQuant". The pattern is:
+    //   "<name>, <legal-form>-<ats-handle>"  OR  "<name>-<ats-handle>".
+    // The ATS handle is always a lowercase word (newtonsoftware, lever, greenhouse,
+    // workday, smartrecruiters, etc.) glued to the company string with a hyphen.
+    let cleaned = line
+      .replace(/,\s*(LLC|L\.L\.C\.?|Inc|Inc\.?|Ltd|Ltd\.?|Corp|Corp\.?|Co\.?|GmbH|S\.?A\.?|AG|LLP|SARL|SRL|Pty|Pte)\s*-\s*[a-z][a-z0-9]+\s*$/i, '')
+      .replace(/\s*-\s*(newtonsoftware|lever|greenhouse|workday|smartrecruiters|icims|jobvite|breezy|bamboohr|ashby|gem|recruitee|teamtailor)\s*$/i, '')
+      .replace(/,\s*(LLC|L\.L\.C\.?|Inc|Inc\.?|Ltd|Ltd\.?|Corp|Corp\.?|Co\.?|GmbH|S\.?A\.?|AG|LLP|SARL|SRL|Pty|Pte)\s*$/i, '');
+    // Strip trailing punctuation that's never part of a company name.
+    return cleaned.replace(/[?:.,\s]+$/, '').trim();
+  }
+  return '';
+}
+
+// Try to find the company name + URL from a link whose href targets the
+// company's LinkedIn page. This is the MOST reliable source — the anchor's
+// text is, by definition, the company name (LinkedIn renders it that way).
+// Use this BEFORE the generic class-based selectors which can match the
+// wrong DOM region after LinkedIn UI updates. Returns null if nothing found.
+function _findCompanyFromAnchor(root) {
+  const anchors = (root || document).querySelectorAll('a[href*="/company/"]');
+  for (const a of anchors) {
+    const href = a.getAttribute('href') || '';
+    // Skip non-company-page anchors that just happen to have "/company/" in
+    // their URL (rare but possible — feed redirects etc).
+    if (/\/(feed|jobs|messaging|notifications)\//.test(href)) continue;
+    // Skip company-logo images that wrap an empty <span> or "aria-label" only.
+    const raw = (a.innerText || a.textContent || '').trim();
+    if (!raw) continue;
+    const cleaned = _cleanCompanyName(raw);
+    if (!cleaned) continue;
+    let fullHref = href;
+    try { fullHref = new URL(href, location.origin).href; } catch (_) {}
+    return { name: cleaned, link: fullHref };
+  }
+  return null;
+}
+
+// Pull the "X weeks ago" / "Reposted 3 days ago" / Hebrew equivalent out of the
+// job top-card. LinkedIn renders this as part of the primary-description
+// container line, alongside location + applicant count, e.g.:
+//   "Tel Aviv District, Israel · 2 weeks ago · 26 applicants"
+// We try a few selectors first, then fall back to scanning the whole top-card's
+// text for any phrase matching "<n> <unit> ago" (or its "Reposted ..." variant).
+// Returns the matched phrase verbatim ("2 weeks ago", "Reposted 3 days ago",
+// "לפני שבועיים") so the popup can display whatever the user is used to seeing.
+// Parse a relative-time string ("11 hours ago", "Reposted 3 days ago", Hebrew
+// equivalents) into the number of milliseconds since the post went up.
+// Returns `null` when the string can't be parsed. Caller does:
+//   postedAtTs = Date.now() - _parseRelativeAgoToMs(text)
+function _parseRelativeAgoToMs(s) {
+  if (!s) return null;
+  const en = String(s).match(/(\d+|a|an|one|about\s+(?:a|an|one|\d+))\s+(minute|hour|day|week|month|year)s?\s+ago/i);
+  if (en) {
+    let nStr = en[1].toLowerCase().replace(/^about\s+/, '');
+    const n = (nStr === 'a' || nStr === 'an' || nStr === 'one') ? 1 : parseInt(nStr, 10);
+    const unit = en[2].toLowerCase();
+    const factor = {
+      minute: 60_000,
+      hour: 3_600_000,
+      day: 86_400_000,
+      week: 604_800_000,
+      month: 30 * 86_400_000,
+      year: 365 * 86_400_000
+    }[unit];
+    return n * factor;
+  }
+  // Hebrew — handle dual/plural forms. "שעה" = 1 hour, "שעתיים" = 2, "X שעות" = N.
+  const he = String(s);
+  const HEBREW_UNITS = {
+    'דקה': { n: 1, ms: 60_000 }, 'דקות': { ms: 60_000 },
+    'שעה': { n: 1, ms: 3_600_000 }, 'שעתיים': { n: 2, ms: 3_600_000 }, 'שעות': { ms: 3_600_000 },
+    'יום': { n: 1, ms: 86_400_000 }, 'יומיים': { n: 2, ms: 86_400_000 }, 'ימים': { ms: 86_400_000 },
+    'שבוע': { n: 1, ms: 604_800_000 }, 'שבועיים': { n: 2, ms: 604_800_000 }, 'שבועות': { ms: 604_800_000 },
+    'חודש': { n: 1, ms: 30 * 86_400_000 }, 'חודשיים': { n: 2, ms: 30 * 86_400_000 }, 'חודשים': { ms: 30 * 86_400_000 },
+    'שנה': { n: 1, ms: 365 * 86_400_000 }, 'שנתיים': { n: 2, ms: 365 * 86_400_000 }, 'שנים': { ms: 365 * 86_400_000 }
+  };
+  const hMatch = he.match(/לפני\s+(?:כ-?\s*)?(?:(\d+)\s+)?(דקה|דקות|שעה|שעתיים|שעות|יום|יומיים|ימים|שבוע|שבועיים|שבועות|חודש|חודשיים|חודשים|שנה|שנתיים|שנים)/);
+  if (hMatch) {
+    const num = hMatch[1] ? parseInt(hMatch[1], 10) : null;
+    const word = hMatch[2];
+    const info = HEBREW_UNITS[word];
+    if (info) {
+      const n = num != null ? num : (info.n || 1);
+      return n * info.ms;
+    }
+  }
+  return null;
+}
+
+function _extractPostedAt(root) {
+  const doc = root || document;
+  // English: "(Reposted )?<n> minute(s)|hour(s)|day(s)|week(s)|month(s)|year(s) ago"
+  // Hebrew:  "לפני <n>? (דקה|דקות|שעה|שעות|יום|ימים|שבוע|שבועיים|שבועות|חודש|חודשיים|חודשים|שנה|שנתיים|שנים)"
+  const RE_EN = /(?:reposted\s+)?(?:about\s+)?(\d+|a|an|one)\s+(minute|hour|day|week|month|year)s?\s+ago/i;
+  const RE_HE = /לפני\s+(?:כ-?\s*)?(?:\d+\s+)?(דקה|דקות|שעה|שעות|יום|ימים|שבוע|שבועיים|שבועות|חודש|חודשיים|חודשים|שנה|שנתיים|שנים)/;
+  const tryText = (text) => {
+    if (!text) return '';
+    const enMatch = text.match(RE_EN);
+    if (enMatch) return enMatch[0].replace(/\s+/g, ' ').trim();
+    const heMatch = text.match(RE_HE);
+    if (heMatch) return heMatch[0].replace(/\s+/g, ' ').trim();
+    return '';
+  };
+  // Strategy 1 — explicit class names at document level. These classes ONLY
+  // appear in the selected job's detail panel; LinkedIn doesn't reuse them
+  // in sidebar list cards, so this can't pull "X weeks ago" from another job.
+  const explicitSels = [
+    '.job-details-jobs-unified-top-card__primary-description-container',
+    '.job-details-jobs-unified-top-card__primary-description',
+    '.jobs-unified-top-card__primary-description',
+    '.jobs-unified-top-card__subtitle-secondary-grouping',
+    '.jobs-details-top-card__subtitle',
+    '.posted-time-ago__text',
+    '[class*="posted-time-ago"]'
+  ];
+  for (const sel of explicitSels) {
+    try {
+      const el = doc.querySelector(sel);
+      if (!el) continue;
+      const found = tryText(el.innerText || el.textContent || '');
+      if (found) return found;
+    } catch (_) {}
+  }
+  // Strategy 2 — find the DETAIL HEADER's metadata <p>. LinkedIn's redesigned
+  // UI hashes all class names (e.g. `_354585b3`), but the header layout is
+  // very stable structurally: it's a short, SINGLE-LINE <p> element whose
+  // innerText follows the pattern "<location> · <X ago> · <applicants>",
+  // sitting near the top of the page.
+  //
+  // List-view cards (which also contain "X ago") are MULTI-line: company,
+  // location, "Posted X ago", etc. each on their own line. We exclude them
+  // by requiring innerText with <=1 newline and length <= 250 chars.
+  //
+  // We iterate <p> elements in document order — the detail header sits
+  // near the top of the DOM, so it's picked up before anything else.
+  try {
+    const ps = doc.querySelectorAll('p');
+    for (const el of ps) {
+      const text = (el.innerText || el.textContent || '').trim();
+      if (text.length < 10 || text.length > 250) continue;
+      // Multi-line content is almost certainly a list card or description
+      // paragraph, not the inline header metadata line.
+      if ((text.match(/\n/g) || []).length > 1) continue;
+      // Require the time-ago pattern to be flanked by separators on at least
+      // one side — that's how the header line looks (loc · X ago · count).
+      // Skip plain prose paragraphs that happen to mention an age.
+      if (!/[·•.,]\s*(?:reposted\s+)?(?:about\s+)?(?:\d+|a|an|one)\s+(?:minute|hour|day|week|month|year)s?\s+ago/i.test(text)
+          && !/(?:reposted\s+)?(?:about\s+)?(?:\d+|a|an|one)\s+(?:minute|hour|day|week|month|year)s?\s+ago\s*[·•.,]/i.test(text)) {
+        // Hebrew variant — "לפני" flanked by separators
+        if (!/[·•.,]\s*לפני/.test(text) && !/לפני[^·]{2,40}[·•.,]/.test(text)) continue;
+      }
+      const found = tryText(text);
+      if (found) return found;
+    }
+  } catch (_) {}
+  // Strategy 3 — anchor on the title element returned by the same selectors
+  // extractJob() uses. Catches job-detail-page (/jobs/view/{id}/) views
+  // where there's no "Selected, " a11y prefix because there's no list.
+  try {
+    const titleSels = [
+      '.job-details-jobs-unified-top-card__job-title',
+      '.jobs-unified-top-card__job-title',
+      '.jobs-details-top-card__job-title',
+      'h1.topcard__title',
+      '.jobs-search__job-details h1',
+      '.job-view-layout h1',
+      'main h1',
+      'h1'
+    ];
+    let titleEl = null;
+    for (const sel of titleSels) {
+      try {
+        const el = doc.querySelector(sel);
+        if (el) { titleEl = el; break; }
+      } catch (_) {}
+    }
+    if (titleEl) {
+      // Walk text nodes in document order starting from titleEl's subtree
+      // forward. Collect up to 3000 chars and scan for the posted-time.
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, null);
+      let passedTitle = false;
+      let collected = '';
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!passedTitle) {
+          if (titleEl.contains(node)) passedTitle = true;
+          continue;
+        }
+        if (titleEl.contains(node)) continue;
+        const v = node.nodeValue || '';
+        if (!v.trim()) continue;
+        collected += v + ' ';
+        if (collected.length > 3000) break;
+      }
+      const found = tryText(collected);
+      if (found) return found;
+    }
+  } catch (_) {}
+  // Strategy 4 — last-resort, used when none of the above pin down the
+  // selected job. Try `.tvm__text--low-emphasis` — first occurrence is most
+  // likely the header. Inaccurate on list views (might pick a sidebar card).
+  try {
+    const el = doc.querySelector('.tvm__text--low-emphasis');
+    if (el) {
+      const found = tryText(el.innerText || el.textContent || '');
+      if (found) return found;
+    }
+  } catch (_) {}
   return '';
 }
 
@@ -210,24 +453,37 @@ function extractJob() {
     'h1'
   ], document);
 
-  let company = findFirstText([
-    '.job-details-jobs-unified-top-card__company-name a',
-    '.job-details-jobs-unified-top-card__company-name',
-    '.jobs-unified-top-card__company-name a',
-    '.jobs-unified-top-card__company-name',
-    '.topcard__org-name-link',
-    '.jobs-details-top-card__company-url',
-    '[class*="company-name"] a',
-    '[class*="company-name"]'
-  ], document);
-
-  let companyLink = findFirstHref([
-    '.job-details-jobs-unified-top-card__company-name a',
-    '.jobs-unified-top-card__company-name a',
-    '.topcard__org-name-link',
-    '.jobs-details-top-card__company-url',
-    '[class*="company-name"] a'
-  ], document);
+  // Prefer the anchor-to-company-page strategy — the most reliable signal
+  // for BOTH the company name AND the company URL across LinkedIn UI
+  // redesigns. The link's visible text is the company name by definition.
+  let company = '';
+  let companyLink = '';
+  const fromAnchor = _findCompanyFromAnchor(document);
+  if (fromAnchor) {
+    company = fromAnchor.name;
+    companyLink = fromAnchor.link;
+  }
+  if (!company) {
+    company = findFirstText([
+      '.job-details-jobs-unified-top-card__company-name a',
+      '.job-details-jobs-unified-top-card__company-name',
+      '.jobs-unified-top-card__company-name a',
+      '.jobs-unified-top-card__company-name',
+      '.topcard__org-name-link',
+      '.jobs-details-top-card__company-url',
+      '[class*="company-name"] a',
+      '[class*="company-name"]'
+    ], document, _cleanCompanyName);
+  }
+  if (!companyLink) {
+    companyLink = findFirstHref([
+      '.job-details-jobs-unified-top-card__company-name a',
+      '.jobs-unified-top-card__company-name a',
+      '.topcard__org-name-link',
+      '.jobs-details-top-card__company-url',
+      '[class*="company-name"] a'
+    ], document);
+  }
 
   // Description extraction — two strategies:
   // 1. Try semantic selectors (legacy LinkedIn).
@@ -289,7 +545,7 @@ function extractJob() {
         if (!company) {
           const cAnchor = container.querySelector('a[href*="/company/"]');
           if (cAnchor) {
-            company = (cAnchor.innerText || '').trim();
+            company = _cleanCompanyName((cAnchor.innerText || '').trim());
             if (!companyLink) {
               try { companyLink = new URL(cAnchor.getAttribute('href'), location.origin).href; }
               catch (_) { companyLink = cAnchor.getAttribute('href') || ''; }
@@ -323,9 +579,20 @@ function extractJob() {
     }
   }
 
+  // Posted-time-ago string ("2 weeks ago" / "לפני שבועיים" / "Reposted 3 days ago").
+  // Best-effort: empty string when LinkedIn doesn't render a clear marker on this page.
+  const postedAt = _extractPostedAt(document);
+  // Compute the absolute timestamp of the posting so the popup can render a
+  // FRESH "X hours/days ago" string on every popup open (not a stale snapshot
+  // from when we scanned). postedAtReposted preserves the "Reposted" prefix
+  // visual when re-formatting.
+  const _agoMs = _parseRelativeAgoToMs(postedAt);
+  const postedAtTs = (_agoMs != null) ? (Date.now() - _agoMs) : null;
+  const postedAtReposted = /reposted/i.test(postedAt || '');
+
   const where = (window.top === window.self) ? 'TOP' : 'iframe:' + location.pathname;
-  console.log('[LJM]', where, 'extractJob ->', { titleLen: title.length, companyLen: company.length, descLen: description.length, hasCompanyLink: !!companyLink, title: title.slice(0,60) });
-  return { title, company, companyLink, description };
+  console.log('[LJM]', where, 'extractJob ->', { titleLen: title.length, companyLen: company.length, descLen: description.length, hasCompanyLink: !!companyLink, postedAt, postedAtTs, title: title.slice(0,60) });
+  return { title, company, companyLink, description, postedAt, postedAtTs, postedAtReposted };
 }
 
 function getJobId() {
@@ -797,6 +1064,9 @@ async function saveJob(job, result, jobIdHint, linkHint, aiSummary) {
     companyLink: job.companyLink || '',
     description: (job.description || '').slice(0, 2000),
     link: linkHint || getJobLink(),
+    postedAt: job.postedAt || '',
+    postedAtTs: (typeof job.postedAtTs === 'number') ? job.postedAtTs : null,
+    postedAtReposted: !!job.postedAtReposted,
     score: result.score,
     verdict: result.verdict,
     savedAt: new Date().toISOString()
@@ -838,7 +1108,7 @@ async function saveJob(job, result, jobIdHint, linkHint, aiSummary) {
         existing.id = id;
         changed = true;
       }
-      for (const key of ['title', 'company', 'companyLink', 'description', 'link']) {
+      for (const key of ['title', 'company', 'companyLink', 'description', 'link', 'postedAt']) {
         if (!existing[key] && record[key]) {
           existing[key] = record[key];
           changed = true;
@@ -847,7 +1117,22 @@ async function saveJob(job, result, jobIdHint, linkHint, aiSummary) {
                    && !/\/search\/results\/companies\//.test(record[key])) {
           existing[key] = record[key];
           changed = true;
+        } else if (key === 'postedAt' && record[key] && existing[key] && existing[key] !== record[key]) {
+          // postedAt is time-sensitive — always refresh to the latest scrape so
+          // the column stays accurate as the posting ages.
+          existing[key] = record[key];
+          changed = true;
         }
+      }
+      // postedAtTs / postedAtReposted — time-sensitive metadata. Always
+      // refresh when the new scan produced fresh values (or fill when blank).
+      if (typeof record.postedAtTs === 'number' && existing.postedAtTs !== record.postedAtTs) {
+        existing.postedAtTs = record.postedAtTs;
+        changed = true;
+      }
+      if (typeof record.postedAtReposted === 'boolean' && existing.postedAtReposted !== record.postedAtReposted) {
+        existing.postedAtReposted = record.postedAtReposted;
+        changed = true;
       }
       // When the new save has a real description (single-job extractor), prefer its verdict/score.
       if (record.description && !existing.description) {
@@ -931,7 +1216,85 @@ function showLoadingBadge() {
 const isTopFrame = window.top === window.self;
 let lastFingerprint = '';
 
+// Refresh time-sensitive metadata on a saved or rejected job (postedAt,
+// companyLink, link) every time the user views the page — even on revisits
+// where handleJob would otherwise early-return on the fingerprint guard or
+// on the "already in rejected cache" guard. Idempotent: writes to storage
+// only when there's an actual delta. Updates BOTH savedJobs and
+// rejectedJobsCache so the matched-jobs table AND the rejected-jobs table
+// both stay current.
+async function refreshSavedJobMetadata(job, jobIdHint, linkHint) {
+  if (!job) return;
+  if (!job.postedAt && !job.companyLink) return; // nothing to write
+  try {
+    const id = jobIdHint || getJobId();
+    const aggKey = (typeof aggressiveDedupKey === 'function')
+      ? aggressiveDedupKey(job.title || '', job.company || '')
+      : null;
+    const linkNow = linkHint || getJobLink();
+    const { savedJobs, rejectedJobsCache } = await new Promise(r =>
+      chrome.storage.local.get({ savedJobs: [], rejectedJobsCache: [] }, r));
+    const writes = {};
+
+    // savedJobs match — by id, then by aggressive title+company key.
+    const sIdx = savedJobs.findIndex(j => {
+      if (id && String(j.id) === String(id)) return true;
+      if (aggKey && aggressiveDedupKey(j.title, j.company) === aggKey) return true;
+      return false;
+    });
+    if (sIdx >= 0) {
+      const existing = savedJobs[sIdx];
+      const u = {};
+      if (job.postedAt && existing.postedAt !== job.postedAt) u.postedAt = job.postedAt;
+      if (typeof job.postedAtTs === 'number' && existing.postedAtTs !== job.postedAtTs) u.postedAtTs = job.postedAtTs;
+      if (typeof job.postedAtReposted === 'boolean' && existing.postedAtReposted !== job.postedAtReposted) u.postedAtReposted = job.postedAtReposted;
+      if (job.companyLink && !existing.companyLink) u.companyLink = job.companyLink;
+      if (linkNow && !existing.link) u.link = linkNow;
+      if (Object.keys(u).length > 0) {
+        Object.assign(savedJobs[sIdx], u);
+        writes.savedJobs = savedJobs;
+        console.log('[LJM] refreshed saved-job metadata', existing.id, u);
+      }
+    }
+
+    // rejectedJobsCache match — by jobId, then by aggKey (rejectedJobsCache
+    // entries store aggKey directly; fall back to recomputing).
+    const rIdx = rejectedJobsCache.findIndex(r => {
+      if (id && r.jobId && String(r.jobId) === String(id)) return true;
+      if (aggKey) {
+        const key = r.aggKey || (r.title && r.company ? aggressiveDedupKey(r.title, r.company) : '');
+        if (key && key === aggKey) return true;
+      }
+      return false;
+    });
+    if (rIdx >= 0) {
+      const existing = rejectedJobsCache[rIdx];
+      const u = {};
+      if (job.postedAt && existing.postedAt !== job.postedAt) u.postedAt = job.postedAt;
+      if (typeof job.postedAtTs === 'number' && existing.postedAtTs !== job.postedAtTs) u.postedAtTs = job.postedAtTs;
+      if (typeof job.postedAtReposted === 'boolean' && existing.postedAtReposted !== job.postedAtReposted) u.postedAtReposted = job.postedAtReposted;
+      if (job.companyLink && !existing.companyLink) u.companyLink = job.companyLink;
+      if (linkNow && !existing.link) u.link = linkNow;
+      if (Object.keys(u).length > 0) {
+        Object.assign(rejectedJobsCache[rIdx], u);
+        writes.rejectedJobsCache = rejectedJobsCache;
+        console.log('[LJM] refreshed rejected-job metadata', existing.jobId || existing.title, u);
+      }
+    }
+
+    if (Object.keys(writes).length === 0) return;
+    chrome.storage.local.set(writes);
+  } catch (e) {
+    console.warn('[LJM] refreshSavedJobMetadata failed', e);
+  }
+}
+
 async function handleJob(job, result, jobIdHint, linkHint) {
+  // Always refresh time-sensitive metadata FIRST — runs even when the
+  // fingerprint guard below early-returns. This is how "postedAt" goes from
+  // "2 weeks ago" to "1 week ago" / "3 weeks ago" as the posting ages.
+  refreshSavedJobMetadata(job, jobIdHint, linkHint);
+
   const fp = (job.title || '') + '|' + (job.description || '').slice(0, 200);
   if (fp === lastFingerprint) return;
   lastFingerprint = fp;
@@ -979,6 +1342,26 @@ async function handleJob(job, result, jobIdHint, linkHint) {
       };
       renderBadge(cachedResult, job, jobIdHint, linkHint);
       console.log('[LJM] using cached AI evaluation for', job.title);
+      // Even when skipping the AI call, refresh time-sensitive metadata on the
+      // existing record. Specifically: postedAt (the "X weeks ago" string)
+      // ages between visits, so re-write it whenever we have a fresher value.
+      // Also fill companyLink / link if they were empty on the cached record.
+      if (job.postedAt || job.companyLink || (linkHint || getJobLink())) {
+        const updates = {};
+        if (job.postedAt && cached.postedAt !== job.postedAt) updates.postedAt = job.postedAt;
+        if (job.companyLink && !cached.companyLink) updates.companyLink = job.companyLink;
+        const linkNow = linkHint || getJobLink();
+        if (linkNow && !cached.link) updates.link = linkNow;
+        if (Object.keys(updates).length > 0) {
+          const idx = savedJobs.findIndex(j => j === cached);
+          if (idx >= 0) {
+            Object.assign(savedJobs[idx], updates);
+            chrome.storage.local.set({ savedJobs }, () => {
+              console.log('[LJM] refreshed cached job metadata', updates);
+            });
+          }
+        }
+      }
       return;
     }
 
@@ -1059,7 +1442,10 @@ async function handleJob(job, result, jobIdHint, linkHint) {
           model: aiSettings.model,
           description: job.description,
           link: getJobLink(),
-          companyLink: job.companyLink
+          companyLink: job.companyLink,
+          postedAt: job.postedAt,
+          postedAtTs: job.postedAtTs,
+          postedAtReposted: job.postedAtReposted
         });
       }
       return;
@@ -1139,8 +1525,12 @@ function extractMessagingActivity() {
 
   // 1. Conversation rows — appears both on /messaging/ inbox AND in the overlay's collapsed list.
   //    Use deep query so we also see into shadow roots used by the redesigned LinkedIn UI.
-  //    Filter to UNREAD rows only — we don't want to re-process every old conversation
-  //    in the inbox on every refresh.
+  //    NOTE: we used to filter to "unread only" here, but that broke the
+  //    expected behavior of 🔔 רענן when the user had already read the reply
+  //    in LinkedIn (it stops being unread → never picked up). Now we scan
+  //    EVERY visible conversation and rely on per-contact dedup:
+  //    `lastReplyPreview` blocks re-processing the same message, and
+  //    pushNotification's 7-day window blocks duplicate notifications.
   const rowSelectors = [
     'li.msg-conversation-listitem',
     '[class*="msg-conversation-listitem"]',
@@ -1155,8 +1545,8 @@ function extractMessagingActivity() {
   }
   let unreadCount = 0;
   for (const row of rows) {
-    if (!_isMessagingRowUnread(row)) continue;
-    unreadCount++;
+    const unread = _isMessagingRowUnread(row);
+    if (unread) unreadCount++;
     const nameEl = row.querySelector(
       '[class*="msg-conversation-listitem__participant-names"], ' +
       '[class*="msg-conversation-card__participant-names"], ' +
@@ -1171,11 +1561,11 @@ function extractMessagingActivity() {
     const preview = (previewEl && previewEl.innerText || '').trim();
     if (name) {
       const direction = detectMessageDirection(preview, name);
-      results.push({ name, preview, direction, source: 'list', unread: true });
+      results.push({ name, preview, direction, source: 'list', unread });
     }
   }
   if (rows.length > 0) {
-    console.log('[LJM] messaging: ' + rows.length + ' rows · ' + unreadCount + ' unread');
+    console.log('[LJM] messaging: ' + rows.length + ' rows · ' + unreadCount + ' unread (scanning all)');
   }
 
   // 2. Open chat bubbles in the floating overlay — legacy LinkedIn UI (deep search for shadow roots too)
@@ -1655,7 +2045,7 @@ function analyzeMessaging() {
   // floating messaging widget inside an iframe that covers the viewport.
   const rows = extractMessagingActivity();
   if (!rows.length) return; // silent — no overlay/inbox visible on this page
-  chrome.storage.local.get({ companyContacts: {} }, ({ companyContacts }) => {
+  chrome.storage.local.get({ companyContacts: {}, savedJobs: [] }, ({ companyContacts, savedJobs }) => {
     let changed = false;
     for (const row of rows) {
       const target = normalizeName(row.name);
@@ -1679,14 +2069,18 @@ function analyzeMessaging() {
           if (!c.statusDates) c.statusDates = {};
 
           if (targetStatusKey === 'messageSent') {
-            // Outgoing — just flip the flag the first time; no notification.
-            if (!c.status.messageSent) {
-              c.status.messageSent = true;
-              if (!c.statusDates.messageSent) {
-                c.statusDates.messageSent = new Date().toISOString();
-              }
+            // Outgoing — append a 'sent' entry to the message history (Iteration 17).
+            // De-dup within this analyze() tick is handled by extractMessagingActivity
+            // returning unique conversations. Avoid double-appends within the same
+            // session by checking the most recent history entry.
+            const last = (c.messageHistory && c.messageHistory[c.messageHistory.length - 1]) || null;
+            const tooSoon = last && last.type === 'sent' &&
+              (Date.now() - new Date(last.date).getTime()) < 5 * 60 * 1000; // 5min
+            if (!tooSoon) {
+              const job = _pickRelevantJob(company, savedJobs);
+              _appendMessageHistory(c, 'sent', job, company);
               changed = true;
-              console.log('[LJM] auto-marked messageSent for', c.name, '@', company);
+              console.log('[LJM] auto-detected sent message · ', c.name, '@', company);
             }
           } else if (targetStatusKey === 'messageReplied') {
             // Incoming message — classify by the contact's PRIOR state, then
@@ -1702,7 +2096,10 @@ function analyzeMessaging() {
               continue;
             }
 
-            const hadSent = !!c.status.messageSent;
+            // Iteration 17 — derive "had we sent before?" from messageHistory
+            // (the canonical store) rather than the legacy boolean.
+            const hadSent = Array.isArray(c.messageHistory)
+              && c.messageHistory.some(e => e && e.type === 'sent');
             const priorReplyCount = c.status.messageReplyCount || 0;
             let replyKind;
             if (!hadSent) {
@@ -1716,13 +2113,9 @@ function analyzeMessaging() {
               replyKind = 'follow-up';
             }
 
-            // Update state.
-            if (!c.status.messageReplied) {
-              c.status.messageReplied = true;
-              if (!c.statusDates.messageReplied) {
-                c.statusDates.messageReplied = new Date().toISOString();
-              }
-            }
+            // Append a 'received' entry to the message history (Iteration 17).
+            const job = _pickRelevantJob(company, savedJobs);
+            _appendMessageHistory(c, 'received', job, company);
             c.status.messageReplyCount = priorReplyCount + 1;
             c.status.lastReplyPreview = newPreview;
             c.statusDates.lastMessageReplied = new Date().toISOString();
@@ -1747,6 +2140,109 @@ function analyzeMessaging() {
   });
 }
 
+// Pick the most-relevant saved job for a company (match → maybe → any). Used
+// when a message event (send/receive) needs to be tagged with a job context.
+// Returns null when no saved job exists for that company.
+function _pickRelevantJob(contactCompany, savedJobs) {
+  const target = (contactCompany || '').trim();
+  if (!target) return null;
+  const companyJobs = (savedJobs || []).filter(j =>
+    (j && j.company || '').trim() === target);
+  return companyJobs.find(j => j.verdict === 'match')
+      || companyJobs.find(j => j.verdict === 'maybe')
+      || companyJobs[0]
+      || null;
+}
+
+// Append a message-history entry to a contact (Iteration 17). Used at every
+// site that previously did `c.status.messageSent = true; c.statusDates...`.
+// `job` may be null when the call site doesn't know the job context (e.g.,
+// the in-page messaging-widget auto-detector). `fallbackCompany` is used to
+// label the entry's jobCompany when `job` is null.
+function _appendMessageHistory(contact, type, job, fallbackCompany) {
+  if (!contact) return null;
+  if (!Array.isArray(contact.messageHistory)) contact.messageHistory = [];
+  const entry = {
+    type, // 'sent' | 'received'
+    jobId: (job && job.id) || null,
+    jobTitle: (job && job.title) || null,
+    jobCompany: (job && job.company) || fallbackCompany || null,
+    date: new Date().toISOString()
+  };
+  contact.messageHistory.push(entry);
+  console.log('[LJM] messageHistory +', type, '·', contact.name,
+    '· job=' + (entry.jobTitle || '(unknown)'),
+    '· @' + (entry.jobCompany || '?'));
+  return entry;
+}
+
+// Mirror of popup.js `_contactBlockKey` — used by the auto-add logic in
+// analyzeConnections to check whether a candidate is on the per-company
+// "do not auto-add" list. Prefers profile slug; falls back to normalized name.
+function _contactBlockKeyContent(c) {
+  if (c && c.profileUrl) {
+    const m = String(c.profileUrl).match(/\/in\/([^/?#]+)/i);
+    if (m) return 'slug:' + m[1].toLowerCase().replace(/\/$/, '');
+  }
+  if (c && c.name) return 'name:' + String(c.name).toLowerCase().trim();
+  return '';
+}
+
+// Extract the canonical /in/<slug> portion of a LinkedIn profile URL so we can
+// compare profile URLs across formats ("/in/foo", "/in/foo/", absolute vs
+// relative, with or without ?query). Returns '' when the input doesn't have
+// the /in/<slug> shape.
+function _normalizeProfileSlug(url) {
+  if (!url) return '';
+  const m = String(url).match(/\/in\/([^/?#]+)/i);
+  return m ? m[1].toLowerCase().replace(/\/$/, '') : '';
+}
+
+// Given a row (from extractConnectionsList or extractNotificationActivity) and
+// the full companyContacts map, return all saved-contact candidates that match
+// the row — disambiguating duplicate names by profileUrl when possible.
+//
+// Why: a user can have two saved contacts with the same name at different
+// companies (e.g., "Ortal Cohen" at Foretellix AND at IBI). A name-only match
+// would flip BOTH on a single connection acceptance and push two notifications
+// — only one is real. profileUrl uniquely identifies the right person.
+//
+// Returns: array of { company, index, contact }. Empty when no match.
+function _findSavedContactsForRow(row, companyContacts) {
+  const target = normalizeName(row && row.name);
+  if (!target) return [];
+  const nameMatches = [];
+  for (const [company, list] of Object.entries(companyContacts || {})) {
+    for (let i = 0; i < list.length; i++) {
+      if (fuzzyMatchName(target, normalizeName(list[i].name))) {
+        nameMatches.push({ company, index: i, contact: list[i] });
+      }
+    }
+  }
+  // 0 or 1 candidates — nothing to disambiguate.
+  if (nameMatches.length <= 1) return nameMatches;
+  // Multiple name matches — try the profileUrl disambiguator.
+  const rowSlug = _normalizeProfileSlug(row && row.profileUrl);
+  if (!rowSlug) {
+    console.warn('[LJM] ambiguous name match "' + target + '" — no profileUrl on row, marking ALL candidates');
+    return nameMatches;
+  }
+  const urlMatches = nameMatches.filter(m =>
+    _normalizeProfileSlug(m.contact.profileUrl) === rowSlug
+  );
+  if (urlMatches.length === 1) {
+    console.log('[LJM] disambiguated "' + target + '" by profileUrl →',
+      urlMatches[0].company + '[' + urlMatches[0].index + ']');
+    return urlMatches;
+  }
+  if (urlMatches.length === 0) {
+    console.warn('[LJM] no profileUrl match for "' + target + '" — falling back to name-only candidates (' + nameMatches.length + ')');
+    return nameMatches;
+  }
+  // >1 url matches — rare (same person tracked under two companies on purpose).
+  return urlMatches;
+}
+
 function extractNotificationActivity() {
   const results = [];
   // Cover both the /notifications/ page list AND the dropdown popup that opens from any page.
@@ -1761,7 +2257,12 @@ function extractNotificationActivity() {
     const key = normalizeName(name);
     if (seen.has(key)) continue;
     seen.add(key);
-    results.push({ name });
+    // Also pull the profile link from this notification item — used downstream
+    // to disambiguate when two saved contacts share this name.
+    const a = item.querySelector && item.querySelector('a[href*="/in/"]');
+    const href = a ? (a.getAttribute('href') || '') : '';
+    const profileUrl = href ? (href.startsWith('http') ? href : 'https://www.linkedin.com' + href) : '';
+    results.push({ name, profileUrl });
   }
   return results;
 }
@@ -1939,27 +2440,25 @@ async function analyzeConnections() {
     // Collect all (row, contact, company) triples — both flips and date updates.
     // We'll iterate this list in DOM-order so "first new acceptance" in single-
     // shot mode means the topmost recent connection on the page.
+    // _findSavedContactsForRow disambiguates duplicate names via profileUrl
+    // (e.g., two saved "Ortal Cohen"s at different companies — only the one
+    // whose profileUrl matches the row gets flipped).
     const flips = [];  // { c, company, row }
     const dateUpdates = []; // { c, company, row } (no flip needed)
     for (const row of rows) {
-      const target = normalizeName(row.name);
-      if (!target) continue;
-      for (const [company, list] of Object.entries(companyContacts)) {
-        for (let i = 0; i < list.length; i++) {
-          const c = list[i];
-          if (!fuzzyMatchName(target, normalizeName(c.name))) continue;
-          if (!c.status) {
-            c.status = {
-              connectSent: true, connectAccepted: false,
-              messageSent: false, messageReplied: false, cvSubmitted: false
-            };
-          }
-          if (!c.statusDates) c.statusDates = {};
-          if (!c.status.connectAccepted) {
-            flips.push({ c, company, row });
-          } else if (row.connectionDate) {
-            dateUpdates.push({ c, company, row });
-          }
+      const matches = _findSavedContactsForRow(row, companyContacts);
+      for (const { company, contact: c } of matches) {
+        if (!c.status) {
+          c.status = {
+            connectSent: true, connectAccepted: false,
+            messageSent: false, messageReplied: false, cvSubmitted: false
+          };
+        }
+        if (!c.statusDates) c.statusDates = {};
+        if (!c.status.connectAccepted) {
+          flips.push({ c, company, row });
+        } else if (row.connectionDate) {
+          dateUpdates.push({ c, company, row });
         }
       }
     }
@@ -1981,8 +2480,8 @@ async function analyzeConnections() {
       for (const list of Object.values(companyContacts)) {
         for (const c of list) trackedNames.add(normalizeName(c.name));
       }
-      const { savedJobs = [] } = await new Promise(r =>
-        chrome.storage.local.get({ savedJobs: [] }, r));
+      const { savedJobs = [], blockedContactsByCompany = {} } = await new Promise(r =>
+        chrome.storage.local.get({ savedJobs: [], blockedContactsByCompany: {} }, r));
       const trackedCompanies = new Set(
         savedJobs.map(j => (j.company || '').trim()).filter(Boolean)
       );
@@ -1998,6 +2497,14 @@ async function analyzeConnections() {
           if (_companyEqualsFuzzy(tc, guessed)) { matchedCompany = tc; break; }
         }
         if (!matchedCompany) continue;
+        // Check the per-company block list — the user previously marked this
+        // person as "no longer at <company>". Skip re-adding.
+        const blocked = blockedContactsByCompany[matchedCompany] || [];
+        const blockKey = _contactBlockKeyContent({ name: row.name, profileUrl: row.profileUrl });
+        if (blockKey && blocked.includes(blockKey)) {
+          console.log('[LJM] auto-add skipped (blocked from company): "' + row.name + '" @ ' + matchedCompany);
+          continue;
+        }
         // Add to companyContacts.
         if (!companyContacts[matchedCompany]) companyContacts[matchedCompany] = [];
         const newContact = {
@@ -2186,7 +2693,11 @@ async function analyzeConnections() {
           if (!c || !c.name) continue;
           const tag = `${c.name}@${company}`;
           if (!c.status || !c.status.connectAccepted) { skippedReasons.push(`${tag} → not-accepted`); continue; }
-          if (c.status.messageSent) { skippedReasons.push(`${tag} → already-messaged`); continue; }
+          // Iteration 17 — check messageHistory (canonical) instead of the
+          // legacy `status.messageSent` flag.
+          const alreadyMessaged = Array.isArray(c.messageHistory)
+            && c.messageHistory.some(e => e && e.type === 'sent');
+          if (alreadyMessaged) { skippedReasons.push(`${tag} → already-messaged`); continue; }
           if (c.draftRejected) { skippedReasons.push(`${tag} → draft-rejected`); continue; }
           followupCandidates.push({
             c, company,
@@ -2320,37 +2831,33 @@ function analyzeNotifications() {
   chrome.storage.local.get({ companyContacts: {} }, ({ companyContacts }) => {
     let changed = false;
     for (const row of rows) {
-      const target = normalizeName(row.name);
-      if (!target) continue;
-      // Update EVERY matching contact across all companies.
-      for (const [company, list] of Object.entries(companyContacts)) {
-        for (let i = 0; i < list.length; i++) {
-          const c = list[i];
-          if (!fuzzyMatchName(target, normalizeName(c.name))) continue;
-          if (!c.status) {
-            c.status = {
-              connectSent: true, connectAccepted: false,
-              messageSent: false, messageReplied: false, cvSubmitted: false
-            };
+      // _findSavedContactsForRow disambiguates duplicate names via profileUrl
+      // (extracted from the notification item — see extractNotificationActivity).
+      const matches = _findSavedContactsForRow(row, companyContacts);
+      for (const { company, contact: c } of matches) {
+        if (!c.status) {
+          c.status = {
+            connectSent: true, connectAccepted: false,
+            messageSent: false, messageReplied: false, cvSubmitted: false
+          };
+        }
+        if (!c.statusDates) c.statusDates = {};
+        if (!c.status.connectAccepted) {
+          c.status.connectAccepted = true;
+          if (!c.statusDates.connectAccepted) {
+            c.statusDates.connectAccepted = new Date().toISOString();
           }
-          if (!c.statusDates) c.statusDates = {};
-          if (!c.status.connectAccepted) {
-            c.status.connectAccepted = true;
-            if (!c.statusDates.connectAccepted) {
-              c.statusDates.connectAccepted = new Date().toISOString();
-            }
-            changed = true;
-            console.log('[LJM] auto-marked connectAccepted for', c.name, '@', company);
-            pushNotification({
-              type: 'connect_accepted',
-              contactName: c.name,
-              companyName: company,
-              profileUrl: c.profileUrl,
-              photoUrl: c.photoUrl
-            });
-            // Additive: also push a Telegram approval with a drafted message (if configured).
-            enqueueTelegramApproval(c, company);
-          }
+          changed = true;
+          console.log('[LJM] auto-marked connectAccepted for', c.name, '@', company);
+          pushNotification({
+            type: 'connect_accepted',
+            contactName: c.name,
+            companyName: company,
+            profileUrl: c.profileUrl,
+            photoUrl: c.photoUrl
+          });
+          // Additive: also push a Telegram approval with a drafted message (if configured).
+          enqueueTelegramApproval(c, company);
         }
       }
     }
@@ -3830,7 +4337,17 @@ async function runMessageOpenCheck() {
     const result = await openMessagingWidgetInPlace(
       pendingMessageOpen.contactName || '',
       pendingMessageOpen.profileUrl,
-      { messageBody: pendingMessageOpen.messageBody, _skipComposeClick: true }
+      {
+        messageBody: pendingMessageOpen.messageBody,
+        _skipComposeClick: true,
+        // Honor the popup's "leave Send to the user" flag (set on the
+        // "💬 הודעה" button). Telegram-approval intents never set this so
+        // they still auto-send.
+        skipSendClick: !!pendingMessageOpen.skipSendClick,
+        // Forward markOnSend (company/contactIndex/jobId/jobTitle) so the
+        // user's Send click appends a history entry with the right context.
+        markOnSend: pendingMessageOpen.markOnSend || null
+      }
     );
     chrome.storage.local.set({ pendingMessageOpen: null });
     if (pendingMessageOpen.telegramApprovalId) {
@@ -5501,9 +6018,14 @@ async function reportTelegramApprovalResult(pendingId, result) {
     if (result && result.ok) {
       entry.status = 'sent';
       await new Promise(r => chrome.storage.local.set({ pendingTelegramApprovals }, r));
-      // Mark messageSent on the contact (same as the inline path does).
-      const { companyContacts = {} } = await new Promise(r =>
-        chrome.storage.local.get({ companyContacts: {} }, r));
+      // Append a 'sent' entry to messageHistory (Iteration 17). The Telegram
+      // approval entry already carries jobId — look it up so the history row
+      // shows the job title.
+      const { companyContacts = {}, savedJobs = [] } = await new Promise(r =>
+        chrome.storage.local.get({ companyContacts: {}, savedJobs: [] }, r));
+      const approvalJob = entry.jobId
+        ? (savedJobs.find(j => j.id === entry.jobId) || null)
+        : null;
       const target = (typeof normalizeName === 'function') ? normalizeName(entry.contactName) : entry.contactName.toLowerCase();
       let touched = false;
       for (const [company, list] of Object.entries(companyContacts)) {
@@ -5515,11 +6037,9 @@ async function reportTelegramApprovalResult(pendingId, result) {
           if (!match) continue;
           if (!c.status) c.status = {};
           if (!c.statusDates) c.statusDates = {};
-          if (!c.status.messageSent) {
-            c.status.messageSent = true;
-            c.statusDates.messageSent = new Date().toISOString();
-            touched = true;
-          }
+          const job = approvalJob || _pickRelevantJob(company, savedJobs);
+          _appendMessageHistory(c, 'sent', job, company);
+          touched = true;
         }
       }
       if (touched) await new Promise(r => chrome.storage.local.set({ companyContacts }, r));
@@ -6103,7 +6623,12 @@ function pickJobTitleAndCompany(cardEl, knownTitle) {
     deepQuerySelectorAll('a[href*="/showcase/"]', cardEl)[0] ||
     null;
   if (cAnchor) {
-    company = (cAnchor.innerText || '').trim();
+    const rawAnchor = (cAnchor.innerText || '').trim();
+    // Route through _cleanCompanyName so we strip recruiter ATS suffixes
+    // ("WorldQuant, LLC-newtonsoftware" → "WorldQuant") — without this the
+    // in-list card's dedup key diverges from the saved record's key (which
+    // was built from extractJob → _findCompanyFromAnchor → _cleanCompanyName).
+    company = _cleanCompanyName(rawAnchor) || rawAnchor;
     try { companyLink = new URL(cAnchor.getAttribute('href'), location.origin).href; }
     catch (_) { companyLink = cAnchor.getAttribute('href') || ''; }
     // Strip query/tracking params so the same company yields the same canonical URL
@@ -6135,6 +6660,10 @@ function pickJobTitleAndCompany(cardEl, knownTitle) {
       .replace(/\s*\((on[-\s]?site|hybrid|remote)\)\s*/gi, ' ')      // mid-string parenthetical
       .replace(/\s+/g, ' ')
       .trim();
+    // Final ATS-suffix pass — covers the fallback-line case where the company
+    // came from innerText line rather than the anchor.
+    const reCleaned = _cleanCompanyName(company);
+    if (reCleaned) company = reCleaned;
   }
   // If no canonical company link was found in the DOM, fall back to a LinkedIn company-search URL.
   // The search top result is virtually always the company itself, so clicking takes the user one
@@ -6463,7 +6992,7 @@ function getRejectedCache() {
   return new Promise(r => chrome.storage.local.get({ rejectedJobsCache: [] }, d => r(d.rejectedJobsCache || [])));
 }
 
-async function addToRejectedCache({ jobId, title, company, reasoning, model, description, link, companyLink }) {
+async function addToRejectedCache({ jobId, title, company, reasoning, model, description, link, companyLink, postedAt, postedAtTs, postedAtReposted }) {
   const cache = await getRejectedCache();
   const aggKey = (typeof aggressiveDedupKey === 'function') ? aggressiveDedupKey(title || '', company || '') : '';
   if (cache.some(r => (jobId && r.jobId === jobId) || (aggKey && r.aggKey === aggKey))) return;
@@ -6472,6 +7001,9 @@ async function addToRejectedCache({ jobId, title, company, reasoning, model, des
     description: (description || '').slice(0, 5000),
     link: link || '',
     companyLink: companyLink || '',
+    postedAt: postedAt || '',
+    postedAtTs: (typeof postedAtTs === 'number') ? postedAtTs : null,
+    postedAtReposted: !!postedAtReposted,
     generatedAt: new Date().toISOString(),
     aggKey
   });
@@ -7022,6 +7554,101 @@ scheduleAnalyze();
 // the user can send a message without leaving their current page.
 // ============================================================
 
+// Attach a one-time click listener to LinkedIn's Send button so that when the
+// user clicks it manually, we flip contact.status.messageSent + statusDates.
+// Used by the popup's "💬 הודעה" button (which pre-fills the body but leaves
+// the Send click to the user).
+//
+// LinkedIn re-renders the messaging widget frequently, so we use a delegated
+// click listener at document level — survives DOM swaps and shadow-root
+// boundaries. We auto-detach the listener after 5 minutes to avoid leaks.
+function attachSendClickListener(markOnSend, bodyEl) {
+  const { company, contactIndex } = markOnSend;
+  if (!company || contactIndex == null || contactIndex < 0) {
+    console.log('[LJM] attachSendClickListener: skipped (invalid markOnSend)', markOnSend);
+    return;
+  }
+  console.log('[LJM] ✅ Send-click listener attached for', company + '[' + contactIndex + ']');
+  let fired = false;
+  const handler = (ev) => {
+    if (fired) return;
+    // Walk up from the event target — find the closest button/role-button
+    // matching a Send label. Click events on the SVG/text inside the button
+    // bubble up via the button.
+    const path = (ev.composedPath && ev.composedPath()) || [ev.target];
+    for (const el of path) {
+      if (!el || el.nodeType !== 1) continue;
+      const tag = (el.tagName || '').toLowerCase();
+      if (tag !== 'button' && (!el.getAttribute || el.getAttribute('role') !== 'button')) continue;
+      const al = ((el.getAttribute && el.getAttribute('aria-label')) || '').toLowerCase();
+      const t = ((el.innerText || el.textContent || '') + '').trim().toLowerCase();
+      const isSend =
+        al === 'send' || al === 'send message' ||
+        al.startsWith('send ') || al.includes('send message') ||
+        t === 'send' || t === 'שלח' || t === 'שליחה' ||
+        // Some LinkedIn variants render Send as an icon button — match the
+        // `data-control-name` attribute that LinkedIn historically used.
+        ((el.getAttribute && el.getAttribute('data-control-name') || '').toLowerCase().includes('send'));
+      if (!isSend) continue;
+      // Diagnostic: log the matched button BEFORE applying region constraint.
+      const r = el.getBoundingClientRect();
+      const vh = window.innerHeight, vw = window.innerWidth;
+      console.log('[LJM] click on Send-like button:',
+        'tag=' + tag, 'al=' + JSON.stringify(al.slice(0, 30)),
+        'text=' + JSON.stringify(t.slice(0, 30)),
+        'rect=', { bottom: Math.round(r.bottom), right: Math.round(r.right) },
+        'viewport=', { vh, vw });
+      // Loose region constraint — must be in the lower-right HALF of the
+      // viewport (was: lower 600px + right 30%, which excluded small browser
+      // windows). Loose constraint avoids hitting the page-level "Send" button
+      // (e.g. invitation note modal) which is typically centered.
+      if (r.bottom < vh * 0.5 || r.right < vw * 0.4) {
+        console.log('[LJM] Send button outside expected widget region, ignoring');
+        continue;
+      }
+      fired = true;
+      console.log('[LJM] ✅ user clicked Send — marking messageSent for',
+        company + '[' + contactIndex + ']');
+      // Defer the storage write a tick so LinkedIn's own click handler runs first.
+      setTimeout(() => {
+        chrome.storage.local.get({ companyContacts: {}, savedJobs: [] }, ({ companyContacts, savedJobs }) => {
+          const list = companyContacts[company] || [];
+          const contact = list[contactIndex];
+          if (!contact) {
+            console.warn('[LJM] markOnSend: contact not found at', company, contactIndex);
+            return;
+          }
+          if (!contact.status) contact.status = {};
+          if (!contact.statusDates) contact.statusDates = {};
+          // Append a 'sent' entry to messageHistory (Iteration 17). Job context
+          // comes from markOnSend.jobId (popup passes it when the user clicked
+          // 💬 הודעה under a specific job row) — fall back to the company's
+          // most-relevant job if not specified.
+          const explicitJob = markOnSend.jobId
+            ? (savedJobs.find(j => j.id === markOnSend.jobId) || null)
+            : null;
+          const job = explicitJob || _pickRelevantJob(company, savedJobs);
+          _appendMessageHistory(contact, 'sent', job, company);
+          chrome.storage.local.set({ companyContacts }, () => {
+            console.log('[LJM] ✅ appended sent history entry for', contact.name);
+          });
+        });
+      }, 60);
+      document.removeEventListener('click', handler, true);
+      return;
+    }
+  };
+  document.addEventListener('click', handler, true);
+  // Safety: auto-detach after 5 minutes so closed-and-forgotten dialogs don't
+  // leave a stale listener hanging around.
+  setTimeout(() => {
+    if (!fired) {
+      document.removeEventListener('click', handler, true);
+      console.log('[LJM] markOnSend listener timed out (no Send click within 5min)');
+    }
+  }, 5 * 60 * 1000);
+}
+
 // Use React's native input setter — directly assigning input.value doesn't
 // trigger React's onChange; this dispatches a proper change event.
 function setReactInputValue(input, value) {
@@ -7037,9 +7664,20 @@ async function openMessagingWidgetInPlace(contactName, profileUrl, opts = {}) {
   const messageBody = (opts && typeof opts.messageBody === 'string')
     ? opts.messageBody.trim() : '';
   const skipComposeClick = !!(opts && opts._skipComposeClick);
+  // When true: type the body into the compose pane but DO NOT click Send.
+  // Used by the popup's "💬 הודעה" button so the user reviews the message
+  // before sending — only the Send click is left to them.
+  const skipSendClick = !!(opts && opts.skipSendClick);
+  // When set ({company, contactIndex}): attach a click listener to the Send
+  // button after typing the body. When the user clicks Send, we flip
+  // status.messageSent on that contact in storage.
+  const markOnSend = (opts && opts.markOnSend && typeof opts.markOnSend === 'object')
+    ? opts.markOnSend : null;
   console.log('[LJM] in-place messaging — for', contactName, '·', profileUrl,
     messageBody ? '· with body (' + messageBody.length + ' chars)' : '',
-    skipComposeClick ? '· skipCompose=true' : '');
+    skipComposeClick ? '· skipCompose=true' : '',
+    skipSendClick ? '· skipSend=true' : '',
+    markOnSend ? '· markOnSend=' + (markOnSend.company || '?') + '[' + markOnSend.contactIndex + ']' : '');
 
   // 1. Find the floating messaging widget container at bottom-right.
   // Reuses findFloatingMessagingWidget (already used by analyzeMessaging) which
@@ -7070,8 +7708,15 @@ async function openMessagingWidgetInPlace(contactName, profileUrl, opts = {}) {
   // Profile-Message-button arrival path: the widget is already open with this
   // contact's conversation. Skip compose/recipient and go straight to body+send.
   if (skipComposeClick) {
-    if (!messageBody) return { ok: true };
-    return await typeBodyAndSend(messageBody, contactName);
+    if (!messageBody) {
+      // Same as the recipient-selected branch above — still hook the Send
+      // listener so the user's manual click marks status.messageSent.
+      if (markOnSend && markOnSend.company && markOnSend.contactIndex >= 0) {
+        attachSendClickListener(markOnSend, null);
+      }
+      return { ok: true };
+    }
+    return await typeBodyAndSend(messageBody, contactName, { skipSendClick, markOnSend });
   }
 
   // 2. Walk up to find the full bubble container.
@@ -7394,8 +8039,16 @@ async function openMessagingWidgetInPlace(contactName, profileUrl, opts = {}) {
 
   // If recipient is selected, optionally type the body + click Send.
   if (recipientSelected) {
-    if (!messageBody) return { ok: true };
-    const sendResult = await typeBodyAndSend(messageBody, contactName);
+    if (!messageBody) {
+      // No body to type but we may still want to mark the contact when the
+      // user clicks Send manually — that's the user-typed-the-message-themselves
+      // case.
+      if (markOnSend && markOnSend.company && markOnSend.contactIndex >= 0) {
+        attachSendClickListener(markOnSend, null);
+      }
+      return { ok: true };
+    }
+    const sendResult = await typeBodyAndSend(messageBody, contactName, { skipSendClick, markOnSend });
     return sendResult;
   }
 
@@ -7434,8 +8087,12 @@ async function openMessagingWidgetInPlace(contactName, profileUrl, opts = {}) {
   // Body typing + Send-click helper (hoisted function declaration
   // so the earlier recipient-selection branch can reference it).
   // ----------------------------------------------------------
-  async function typeBodyAndSend(text, contactName) {
-    console.log('[LJM] typing body for', contactName, '·', text.length, 'chars');
+  async function typeBodyAndSend(text, contactName, sendOpts = {}) {
+    const skipSend = !!sendOpts.skipSendClick;
+    const markOnSend = sendOpts.markOnSend || null;
+    console.log('[LJM] typing body for', contactName, '·', text.length, 'chars',
+      skipSend ? '· skipSend=true (user will click Send)' : '',
+      markOnSend ? '· markOnSend=' + (markOnSend.company || '?') + '[' + markOnSend.contactIndex + ']' : '');
 
     // Wait for the contenteditable message-body field to appear. After the
     // recipient is selected LinkedIn replaces the typeahead with a normal
@@ -7531,6 +8188,20 @@ async function openMessagingWidgetInPlace(contactName, profileUrl, opts = {}) {
     console.log('[LJM] body after typing:', JSON.stringify(actual.slice(0, 80)));
     if (!actual) return { ok: false, error: 'body-typing-failed' };
 
+    // If caller requested skipSendClick, we're done — the body is pre-filled
+    // and the user will review + click Send themselves.
+    if (skipSend) {
+      console.log('[LJM] body filled, leaving Send to the user');
+      // If markOnSend is configured, watch for the Send click via a MutationObserver
+      // on the messaging widget area. When the user clicks Send LinkedIn replaces
+      // the body editable's content with empty / clears it, so we listen for a
+      // direct click on a Send button instead.
+      if (markOnSend && markOnSend.company && markOnSend.contactIndex >= 0) {
+        attachSendClickListener(markOnSend, bodyEl);
+      }
+      return { ok: true, skipped: 'send' };
+    }
+
     // Find and click the Send button. The bottom-right messaging widget renders
     // a Send button at the bottom-right of the compose pane. LinkedIn versions
     // use varied aria-labels — match generously.
@@ -7607,7 +8278,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // Sub-frames must NOT respond — otherwise their (always-failing) response
   // races the top-frame's real response and the popup wrongly falls back.
   if (!isTopFrame) return false;
-  openMessagingWidgetInPlace(msg.contactName, msg.profileUrl).then(result => {
+  // Forward optional messageBody (the AI-drafted text we want pre-filled in
+  // the compose pane), skipSendClick (when true, we type the body but
+  // leave the Send click to the user — used by the "💬 הודעה" button), and
+  // markOnSend (when set, observe the user's Send click and mark
+  // contact.status.messageSent in storage).
+  const opts = {
+    messageBody: typeof msg.messageBody === 'string' ? msg.messageBody : '',
+    skipSendClick: !!msg.skipSendClick,
+    markOnSend: (msg.markOnSend && typeof msg.markOnSend === 'object')
+      ? msg.markOnSend : null
+  };
+  openMessagingWidgetInPlace(msg.contactName, msg.profileUrl, opts).then(result => {
     // Old envelope: popup only checks response.ok. Function now returns {ok, error?}.
     const ok = !!(result && (result.ok === true || result === true));
     sendResponse({ ok, error: result && result.error });
@@ -7893,7 +8575,11 @@ async function handleTelegramCallback(cb) {
     const live = list.find(c =>
       c && c.name && c.name.toLowerCase().trim() === entry.contactName.toLowerCase().trim()
     );
-    if (live && live.status && live.status.messageSent) {
+    // Iteration 17 — check messageHistory (canonical) instead of the legacy
+    // `status.messageSent` flag for the cross-bubble duplicate-send guard.
+    const alreadyMessagedLive = live && Array.isArray(live.messageHistory)
+      && live.messageHistory.some(e => e && e.type === 'sent');
+    if (alreadyMessagedLive) {
       console.log('[LJM] telegram: contact already messaged — closing this stale bubble silently', pendingId);
       entry.status = 'sent';
       await new Promise(r => chrome.storage.local.set({ pendingTelegramApprovals }, r));
@@ -7951,7 +8637,10 @@ async function handleTelegramCallback(cb) {
     // Mark the contact's messageSent flag — same as analyzeMessaging would when
     // the user types it manually. Update EVERY matching contact across companies.
     const { companyContacts = {} } = await new Promise(r =>
-      chrome.storage.local.get({ companyContacts: {} }, r));
+      chrome.storage.local.get({ companyContacts: {}, savedJobs: [] }, r));
+    const approvalJob2 = entry.jobId
+      ? (savedJobs.find(j => j.id === entry.jobId) || null)
+      : null;
     const target = (typeof normalizeName === 'function') ? normalizeName(entry.contactName) : entry.contactName.toLowerCase();
     let touched = false;
     for (const [company, list] of Object.entries(companyContacts)) {
@@ -7963,11 +8652,9 @@ async function handleTelegramCallback(cb) {
         if (!match) continue;
         if (!c.status) c.status = {};
         if (!c.statusDates) c.statusDates = {};
-        if (!c.status.messageSent) {
-          c.status.messageSent = true;
-          c.statusDates.messageSent = new Date().toISOString();
-          touched = true;
-        }
+        const job = approvalJob2 || _pickRelevantJob(company, savedJobs);
+        _appendMessageHistory(c, 'sent', job, company);
+        touched = true;
       }
     }
     if (touched) await new Promise(r => chrome.storage.local.set({ companyContacts }, r));
