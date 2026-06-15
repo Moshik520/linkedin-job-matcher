@@ -773,6 +773,7 @@ function ensureScanLogPanel() {
     <div class="ljm-sl-header">
       <button class="ljm-sl-toggle" type="button" title="כווץ / הרחב">▲</button>
       <span class="ljm-sl-title">🤖 חלון סריקה</span>
+      <button class="ljm-sl-pause" type="button" title="כבה/הפעל סריקת משרות בכל הדפים">⏸</button>
       <button class="ljm-sl-clear" type="button" title="נקה רשימה">🗑️</button>
       <button class="ljm-sl-close" type="button" title="סגור">×</button>
     </div>
@@ -802,6 +803,17 @@ function ensureScanLogPanel() {
     panel.dataset.collapsed = collapsed ? '0' : '1';
     panel.querySelector('.ljm-sl-toggle').textContent = collapsed ? '▲' : '▼';
   });
+  // Pause / resume the global job-scan switch. Stored in chrome.storage.local
+  // so the choice survives navigation; reflected back via the onChanged listener
+  // declared near the top of this file.
+  panel.querySelector('.ljm-sl-pause').addEventListener('click', () => {
+    const next = !_scanPaused;
+    chrome.storage.local.set({ scanPaused: next }, () => {
+      console.log('[LJM] scan ' + (next ? 'PAUSED' : 'RESUMED') + ' globally');
+    });
+  });
+  // Reflect the initial pause state into the button + title.
+  updateScanPauseButton(panel);
   // Tab switching
   panel.querySelectorAll('.ljm-sl-tab').forEach(tabBtn => {
     tabBtn.addEventListener('click', () => switchScanLogTab(tabBtn.dataset.tab));
@@ -809,6 +821,27 @@ function ensureScanLogPanel() {
   // Load persisted summaries into the summaries tab.
   loadPersistedSummaries();
   return panel;
+}
+
+// Reflect _scanPaused into the panel: swap the button icon (⏸/▶), tint the
+// title red when paused, update the tooltip. Safe to call without a panel —
+// just no-ops if none exists yet.
+function updateScanPauseButton(panel) {
+  panel = panel || document.getElementById('ljm-scan-log');
+  if (!panel) return;
+  const btn = panel.querySelector('.ljm-sl-pause');
+  const title = panel.querySelector('.ljm-sl-title');
+  if (btn) {
+    btn.textContent = _scanPaused ? '▶' : '⏸';
+    btn.title = _scanPaused
+      ? 'הפעל מחדש את סריקת המשרות בכל הדפים'
+      : 'כבה את סריקת המשרות בכל הדפים';
+    btn.classList.toggle('ljm-sl-paused', _scanPaused);
+  }
+  if (title) {
+    title.textContent = _scanPaused ? '⏸ הסריקה כבויה' : '🤖 חלון סריקה';
+    title.classList.toggle('ljm-sl-title-paused', _scanPaused);
+  }
 }
 
 function switchScanLogTab(tab) {
@@ -1117,20 +1150,19 @@ async function saveJob(job, result, jobIdHint, linkHint, aiSummary) {
                    && !/\/search\/results\/companies\//.test(record[key])) {
           existing[key] = record[key];
           changed = true;
-        } else if (key === 'postedAt' && record[key] && existing[key] && existing[key] !== record[key]) {
-          // postedAt is time-sensitive — always refresh to the latest scrape so
-          // the column stays accurate as the posting ages.
-          existing[key] = record[key];
-          changed = true;
         }
+        // NOTE: `postedAt` and `postedAtTs` are NOT refreshed when the
+        // existing record already has a value. The display ages naturally
+        // from the stored absolute timestamp. Refreshing per-visit caused
+        // popup re-render thrashing (postedAtTs drifts seconds-per-tick).
       }
-      // postedAtTs / postedAtReposted — time-sensitive metadata. Always
-      // refresh when the new scan produced fresh values (or fill when blank).
-      if (typeof record.postedAtTs === 'number' && existing.postedAtTs !== record.postedAtTs) {
+      // First-capture only — legacy records that have postedAt but no Ts/Reposted
+      // yet still get filled. After that they're stable.
+      if (typeof record.postedAtTs === 'number' && typeof existing.postedAtTs !== 'number') {
         existing.postedAtTs = record.postedAtTs;
         changed = true;
       }
-      if (typeof record.postedAtReposted === 'boolean' && existing.postedAtReposted !== record.postedAtReposted) {
+      if (typeof record.postedAtReposted === 'boolean' && typeof existing.postedAtReposted !== 'boolean') {
         existing.postedAtReposted = record.postedAtReposted;
         changed = true;
       }
@@ -1216,6 +1248,25 @@ function showLoadingBadge() {
 const isTopFrame = window.top === window.self;
 let lastFingerprint = '';
 
+// Global "pause scanning" switch. When true, analyze() short-circuits the
+// job-extraction path (extractJob/handleJob/decorateJobList/deep-scan) so the
+// scan log stops getting new entries — regardless of which page the user is on.
+// Other automatic behaviors (message detection, connection-acceptance
+// notifications, refresh flows triggered by user intent) keep working.
+// Persisted in chrome.storage.local.scanPaused so it survives navigation.
+let _scanPaused = false;
+chrome.storage.local.get({ scanPaused: false }, ({ scanPaused }) => {
+  _scanPaused = !!scanPaused;
+  // Reflect initial state into the panel (if it has already been created).
+  if (typeof updateScanPauseButton === 'function') updateScanPauseButton();
+});
+chrome.storage.onChanged.addListener(changes => {
+  if (changes.scanPaused) {
+    _scanPaused = !!changes.scanPaused.newValue;
+    if (typeof updateScanPauseButton === 'function') updateScanPauseButton();
+  }
+});
+
 // Refresh time-sensitive metadata on a saved or rejected job (postedAt,
 // companyLink, link) every time the user views the page — even on revisits
 // where handleJob would otherwise early-return on the fingerprint guard or
@@ -1245,9 +1296,16 @@ async function refreshSavedJobMetadata(job, jobIdHint, linkHint) {
     if (sIdx >= 0) {
       const existing = savedJobs[sIdx];
       const u = {};
-      if (job.postedAt && existing.postedAt !== job.postedAt) u.postedAt = job.postedAt;
-      if (typeof job.postedAtTs === 'number' && existing.postedAtTs !== job.postedAtTs) u.postedAtTs = job.postedAtTs;
-      if (typeof job.postedAtReposted === 'boolean' && existing.postedAtReposted !== job.postedAtReposted) u.postedAtReposted = job.postedAtReposted;
+      // NOTE: postedAt / postedAtTs / postedAtReposted are NOT refreshed
+      // on every page visit anymore. They drifted by a few seconds every
+      // analyze() tick (postedAtTs = Date.now() - relativeMs), which made
+      // the popup re-render constantly ("jumping"). The display ages
+      // automatically anyway — `_formatRelativeAgo(postedAtTs)` in the
+      // popup computes the fresh "X hours ago" from the unchanging stored
+      // timestamp. The original value is captured by saveJob() at first
+      // save; that's enough. If you ever need to re-scrape postedAt for
+      // a stored job, do it from saveJob (e.g., via re-evaluation), not
+      // here from the per-tick refreshSavedJobMetadata.
       if (job.companyLink && !existing.companyLink) u.companyLink = job.companyLink;
       if (linkNow && !existing.link) u.link = linkNow;
       if (Object.keys(u).length > 0) {
@@ -1270,9 +1328,9 @@ async function refreshSavedJobMetadata(job, jobIdHint, linkHint) {
     if (rIdx >= 0) {
       const existing = rejectedJobsCache[rIdx];
       const u = {};
-      if (job.postedAt && existing.postedAt !== job.postedAt) u.postedAt = job.postedAt;
-      if (typeof job.postedAtTs === 'number' && existing.postedAtTs !== job.postedAtTs) u.postedAtTs = job.postedAtTs;
-      if (typeof job.postedAtReposted === 'boolean' && existing.postedAtReposted !== job.postedAtReposted) u.postedAtReposted = job.postedAtReposted;
+      // Same as the savedJobs branch — postedAt/Ts/Reposted are NOT
+      // refreshed per analyze() tick. Display ages naturally from the
+      // stored timestamp.
       if (job.companyLink && !existing.companyLink) u.companyLink = job.companyLink;
       if (linkNow && !existing.link) u.link = linkNow;
       if (Object.keys(u).length > 0) {
@@ -2558,8 +2616,19 @@ async function analyzeConnections() {
       // pushNotification's 7-day window). Count how many actually got
       // appended (i.e., weren't deduped) — those are the ones surfaced to
       // the user as "new" in the bell tab.
+      //
+      // Iterate in REVERSE order — `allMatched` is built top-down from the
+      // LinkedIn connections page (newest acceptance at index 0). Without
+      // reversal, the newest acceptance would be pushed FIRST → lowest ts →
+      // sink to the bottom of the panel under our DESC-by-ts sort. By
+      // reversing, the OLDEST acceptance gets pushed first (lowest ts), the
+      // NEWEST acceptance gets pushed last (highest ts), and the popup's
+      // DESC sort then places the newest LinkedIn acceptance at the TOP —
+      // matching the user's expectation that "the person I just connected
+      // with most recently shows up first".
       const notifiedNames = [];
-      for (const { c, company } of allMatched) {
+      for (let i = allMatched.length - 1; i >= 0; i--) {
+        const { c, company } = allMatched[i];
         const pushed = await pushNotification({
           type: 'connect_accepted',
           contactName: c.name,
@@ -2790,8 +2859,12 @@ async function analyzeConnections() {
     }
 
     // NORMAL mode: process ALL flips + date updates (existing behavior).
+    // Same reverse-iteration trick as the notifications-only branch above —
+    // ensures the NEWEST LinkedIn acceptance (top of flips) is pushed LAST
+    // (highest ts) and lands at the TOP of the bell panel under DESC sort.
     let changed = false;
-    for (const { c, company, row } of flips) {
+    for (let i = flips.length - 1; i >= 0; i--) {
+      const { c, company, row } = flips[i];
       c.status.connectAccepted = true;
       changed = true;
       console.log('[LJM] auto-marked connectAccepted for', c.name, '@', company);
@@ -5725,6 +5798,15 @@ function findConnectionsSearchInput() {
 }
 
 async function runBatchConnectionVerifyOnConnectionsPage() {
+  // Iteration 19 — dropped entirely. Typing 10 names into LinkedIn's
+  // connections-page search box on every 🔔 רענן was the textbook bot
+  // signature that triggered repeat soft-blocks. The passive scan in
+  // `analyzeConnections` (notifications-only mode) catches the common
+  // case (recently-accepted contacts at the top of the list); we accept
+  // the trade-off of missing contacts buried deeper. To restore, remove
+  // this early-return.
+  return false;
+  // eslint-disable-next-line no-unreachable
   if (!isTopFrame) return false;
   if (!/\/mynetwork\/invite-connect\/connections/i.test(location.pathname)) return false;
   if (_batchVerifyRanThisLoad) return false;
@@ -6299,6 +6381,154 @@ async function persistProfileContact(intent, statusFlags) {
       chrome.storage.local.set({ companyContacts }, resolve);
     });
   });
+}
+
+// Triggered by the popup's "paste a LinkedIn URL" add-contact flow. When the
+// background script opens the profile page in a hidden tab, this picks up the
+// `pendingProfileImport` intent and extracts name + photo + headline, writes
+// `profileImportResult` to storage, and lets background close the tab. We
+// dedupe via a once-per-load flag because analyze() ticks fire continuously.
+let _profileImportRanThisLoad = false;
+async function runProfileImport() {
+  if (!isTopFrame || !isProfilePage()) return false;
+  if (_profileImportRanThisLoad) return false;
+  const { pendingProfileImport: intent } = await new Promise(r =>
+    chrome.storage.local.get({ pendingProfileImport: null }, r));
+  if (!intent || !intent.profileUrl) return false;
+  if (Date.now() - (intent.ts || 0) > 60_000) {
+    await new Promise(r => chrome.storage.local.set({ pendingProfileImport: null }, r));
+    return false;
+  }
+  // Verify URL matches — extract slug from both and compare.
+  const intentSlug = (intent.profileUrl.match(/\/in\/([^/?#]+)/i) || [])[1];
+  const hereSlug = (location.pathname.match(/\/in\/([^/?#]+)/i) || [])[1];
+  if (!intentSlug || !hereSlug || intentSlug.toLowerCase() !== hereSlug.toLowerCase()) {
+    return false; // different profile; ignore
+  }
+  _profileImportRanThisLoad = true;
+  console.log('[LJM] runProfileImport for slug=' + intentSlug);
+
+  // Give LinkedIn a beat to render the top card (lazy-loaded).
+  await new Promise(r => setTimeout(r, 800));
+
+  // Name — try several selectors; the H1 is the most reliable.
+  let name = '';
+  const nameSelectors = [
+    'h1.text-heading-xlarge',
+    '.pv-text-details__left-panel h1',
+    'main h1',
+    'h1'
+  ];
+  for (const sel of nameSelectors) {
+    try {
+      const el = document.querySelector(sel);
+      if (el && el.innerText) {
+        name = el.innerText.trim().split('\n')[0].trim();
+        if (name) break;
+      }
+    } catch (_) {}
+  }
+
+  // Headline — short professional summary right under the name.
+  let headline = '';
+  const headlineSelectors = [
+    '.text-body-medium.break-words',
+    '.pv-text-details__left-panel .text-body-medium',
+    '.top-card-layout__headline',
+    '[class*="top-card__subline"]',
+    '.text-body-medium'
+  ];
+  for (const sel of headlineSelectors) {
+    try {
+      const els = document.querySelectorAll(sel);
+      for (const el of els) {
+        const txt = (el.innerText || '').trim();
+        if (txt && txt.length > 5 && txt.length < 250 && !/\d+\s+(connection|follower|חיבור|עוקב)/i.test(txt)) {
+          headline = txt.replace(/\s+/g, ' ');
+          break;
+        }
+      }
+      if (headline) break;
+    } catch (_) {}
+  }
+
+  // Photo — reuse the multi-strategy extraction from persistProfileContact.
+  let photoUrl = '';
+  const tryImgAttrs = (img) => {
+    const attrs = [
+      img.getAttribute('src'),
+      img.getAttribute('data-delayed-url'),
+      img.getAttribute('data-src'),
+      img.getAttribute('data-li-src')
+    ];
+    const srcset = img.getAttribute('srcset');
+    if (srcset) attrs.push(srcset.split(',')[0].trim().split(/\s+/)[0]);
+    for (const src of attrs) {
+      if (src && /^https?:\/\/(media|static)[-.]?licdn\.com\//i.test(src)) return src;
+    }
+    return '';
+  };
+  // Strategy 1: targeted class/alt selectors.
+  const photoSels = [
+    'img.pv-top-card__photo',
+    'img.profile-photo-edit__preview',
+    'img[class*="profile-photo" i]',
+    'img[class*="presence-entity__image" i]',
+    'img[class*="top-card-profile-picture" i]',
+    'img[alt*="profile photo" i]',
+    'img[alt*="profile picture" i]'
+  ];
+  for (const sel of photoSels) {
+    try {
+      const imgs = document.querySelectorAll(sel);
+      for (const img of imgs) {
+        const u = tryImgAttrs(img);
+        if (u) { photoUrl = u; break; }
+      }
+      if (photoUrl) break;
+    } catch (_) {}
+  }
+  // Strategy 2: any LinkedIn-CDN <img> in the top of the page at profile-photo size.
+  if (!photoUrl) {
+    for (let attempt = 0; attempt < 5 && !photoUrl; attempt++) {
+      for (const img of document.querySelectorAll('img')) {
+        const rect = img.getBoundingClientRect();
+        if (rect.top < -100 || rect.top > 600) continue;
+        if (rect.width < 50 || rect.width > 300) continue;
+        const u = tryImgAttrs(img);
+        if (u) { photoUrl = u; break; }
+      }
+      if (!photoUrl) await new Promise(r => setTimeout(r, 300));
+    }
+  }
+
+  console.log('[LJM] profile-import →',
+    'name=' + JSON.stringify(name.slice(0, 40)),
+    'headline=' + JSON.stringify(headline.slice(0, 50)),
+    'photo=' + (photoUrl ? 'yes' : 'no'));
+
+  // Canonical profileUrl — strip query/hash for storage.
+  let cleanUrl = location.href;
+  try {
+    const u = new URL(cleanUrl);
+    u.search = '';
+    u.hash = '';
+    cleanUrl = u.href;
+  } catch (_) {}
+
+  await new Promise(r => chrome.storage.local.set({
+    profileImportResult: {
+      ok: true,
+      name,
+      headline,
+      photoUrl,
+      profileUrl: cleanUrl,
+      ts: Date.now()
+    }
+  }, r));
+  // Clear the intent so a future re-load of the same profile doesn't auto-process.
+  await new Promise(r => chrome.storage.local.set({ pendingProfileImport: null }, r));
+  return true;
 }
 
 async function runProfileCheck() {
@@ -7468,8 +7698,9 @@ function analyze() {
   analyzeConnections();
   // Highlight software-dev profiles in people lists and inject a one-click "+ הוסף" button
   decorateDevCards();
-  // Bulk-scan job cards on search results pages — badge each card + auto-save match/maybe
-  decorateJobList();
+  // Bulk-scan job cards on search results pages — badge each card + auto-save match/maybe.
+  // Honors the user's global pause switch from the scan-log panel.
+  if (!_scanPaused) decorateJobList();
   // Inject the "deep scan" button on job list pages for manual click-through of all cards
   injectDeepScanButton();
   // Profile-page actions — verify-degree intent first (read-only, fastest),
@@ -7478,6 +7709,7 @@ function analyze() {
   if (isProfilePage()) {
     runConnectionVerifyCheck(); // per-contact /refresh verification
     runMessageOpenCheck();
+    runProfileImport();         // popup paste-URL flow: extract name/photo/headline
     runProfileCheck();
     return;
   }
@@ -7494,6 +7726,13 @@ function analyze() {
     return;
   }
   if (isMessagingPage() || isNotificationsPage() || isMyNetworkPage()) return; // skip job extraction on dedicated pages
+  // Global pause: when the user clicked ⏸ in the scan-log header, stop scanning
+  // jobs on every page. Other periodic checks (messaging, notifications)
+  // already ran above and remain active.
+  if (_scanPaused) {
+    if (isTopFrame) ensureScanLogPanel(); // keep panel visible so user can resume
+    return;
+  }
   const job = extractJob();
   if (!job || (!job.title && !job.description)) {
     if (isTopFrame) showLoadingBadge();

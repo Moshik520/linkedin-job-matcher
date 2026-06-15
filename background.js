@@ -56,8 +56,66 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'IMPORT_CONTACT_FROM_PROFILE') {
+    importContactFromProfileUrl(msg.company, msg.profileUrl)
+      .then(result => sendResponse(result))
+      .catch(err => {
+        console.warn('[LJM bg] profile import failed:', err);
+        sendResponse({ ok: false, error: String(err && err.message || err) });
+      });
+    return true;
+  }
+
   return false;
 });
+
+// Open the requested LinkedIn profile in a hidden background tab, ask
+// content.js (via `pendingProfileImport` storage intent) to extract name +
+// photo + headline, then return the result. Tab is closed at the end.
+let _profileImportInFlight = null;
+async function importContactFromProfileUrl(company, profileUrl) {
+  if (_profileImportInFlight) {
+    console.log('[LJM bg] profile-import already in flight — piggybacking');
+    return _profileImportInFlight;
+  }
+  _profileImportInFlight = (async () => {
+    try {
+      // Normalize URL — must be linkedin.com/in/<slug>/ for content.js to match.
+      let normalizedUrl = profileUrl;
+      try {
+        const u = new URL(profileUrl);
+        u.search = '';
+        u.hash = '';
+        normalizedUrl = u.href;
+      } catch (_) {}
+      const ts = Date.now();
+      await chromeStorageSet({
+        pendingProfileImport: { company, profileUrl: normalizedUrl, ts },
+        profileImportResult: null
+      });
+      const tab = await chromeTabsCreate({ url: normalizedUrl, active: false });
+      if (!tab || !tab.id) throw new Error('failed to open profile tab');
+      // Poll for the result.
+      let result = null;
+      const startTs = Date.now();
+      while (Date.now() - startTs < 30_000) {
+        const d = await chromeStorageGet({ profileImportResult: null });
+        if (d.profileImportResult && d.profileImportResult.ts >= ts) {
+          result = d.profileImportResult;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 500));
+      }
+      await maybeCloseScanTab(tab.id, 'profile-import');
+      await chromeStorageSet({ pendingProfileImport: null, profileImportResult: null });
+      if (!result) return { ok: false, error: 'timeout — לא הצלחנו לחלץ פרטים מהפרופיל' };
+      return result;
+    } finally {
+      _profileImportInFlight = null;
+    }
+  })();
+  return _profileImportInFlight;
+}
 
 // Lightweight "discover new acceptances" pass — opens /connections in a
 // background tab, lets analyzeConnections (in notifications-only mode) flip
@@ -321,6 +379,16 @@ async function refreshAllContacts() {
 // sets the intent, waits for the content script to write a result, applies it.
 // Capped at VERIFY_MAX_PROFILES_PER_REFRESH per call.
 async function verifyPendingConnectionsInTab(tabId) {
+  // Iteration 19 — dropped entirely. Staging `pendingConnectionVerifyBatch`
+  // caused the content script to type up to 10 names into LinkedIn's
+  // connections-page search box, which is the textbook bot signature that
+  // triggered repeat soft-blocks. The passive scan in `analyzeConnections`
+  // (notifications-only mode + the single-shot acceptance scan in Phase 2)
+  // catches the common case (recently-accepted contacts at the top of the
+  // list). Accept the trade-off of missing older buried pending contacts.
+  // To restore the batch verification, delete the early-return below.
+  return { checked: 0, newlyAccepted: [], remainingUnconfirmed: 0 };
+  // eslint-disable-next-line no-unreachable
   const stats = { checked: 0, newlyAccepted: [], remainingUnconfirmed: 0 };
   const { companyContacts = {}, savedJobs = [] } = await chromeStorageGet({
     companyContacts: {}, savedJobs: []

@@ -3,7 +3,7 @@
   "name": "LinkedIn Junior Dev Job Matcher",
   "version": "0.1.0",
   "description": "Highlights LinkedIn jobs that fit a junior software developer profile (up to ~1 year experience).",
-  "permissions": ["storage", "activeTab", "tabs"],
+  "permissions": ["storage", "activeTab", "tabs", "downloads"],
   "host_permissions": [
     "https://*.linkedin.com/*",
     "https://*.theworker.co.il/*"

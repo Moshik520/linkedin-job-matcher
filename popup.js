@@ -15,6 +15,12 @@ const expandedCompanies = new Set();
 const expandedSummaries = new Set();
 const expandedInterviewPanels = new Set(); // jobIds whose interview-Q panel is open
 const expandedMessageHistories = new Set(); // "<company>::<index>" keys whose message-history panel is open
+// Same key shape — tracks which contact rows currently have a draft-message
+// panel open. Without this, generating a draft triggers a companyContacts
+// storage write → loadAll() re-renders → the dynamically-appended panel
+// disappears mid-flow. We persist this across re-renders by re-injecting
+// the panel after each render.
+const expandedDraftPanels = new Set();
 // Per-job auto-connect count chosen by the user (in-memory only — survives
 // re-renders inside the same popup session but resets to 1 when the popup
 // is reopened). Without this, the `<select>` resets on every render because
@@ -62,6 +68,7 @@ function savePopupUiState() {
     expandedSummaries: [...expandedSummaries],
     expandedInterviewPanels: [...expandedInterviewPanels],
     expandedMessageHistories: [...expandedMessageHistories],
+    expandedDraftPanels: [...expandedDraftPanels],
     scrollY: _getScrollY(),
     ts: Date.now()
   };
@@ -94,6 +101,10 @@ function restorePopupUiState() {
         if (Array.isArray(s.expandedMessageHistories)) {
           expandedMessageHistories.clear();
           s.expandedMessageHistories.forEach(k => expandedMessageHistories.add(k));
+        }
+        if (Array.isArray(s.expandedDraftPanels)) {
+          expandedDraftPanels.clear();
+          s.expandedDraftPanels.forEach(k => expandedDraftPanels.add(k));
         }
         // Sync tab button highlight (loadAll renders TBODY but the tab btns
         // come from popup.html and need their .active class updated).
@@ -141,6 +152,10 @@ const TABLE_HEADERS = {
   // (or contacts) whose "קו"ח הוגשו" pill was toggled while this job was
   // expanded — surfacing accountability for past submissions.
   submitted: ['חברה', 'פורסם', 'תפקיד', 'אנשי קשר', 'הוגש ע"י', ''],
+  // Same layout as matched plus a "הועבר ב" column showing when the job was
+  // parked. The job is hidden from "מתאימות" but kept in savedJobs so future
+  // scans skip re-evaluation.
+  parked: ['חברה', 'פורסם', 'תפקיד', 'אנשי קשר', 'הועבר ב', ''],
   notifications: [] // single-cell rich rows — no column headers
 };
 
@@ -747,11 +762,16 @@ function onMessageHistoryToggle(companyName, contactIndex) {
 }
 
 async function onDraftMessageClick(companyName, contactIndex) {
+  console.log('[LJM popup] ✉️ click → onDraftMessageClick', companyName, contactIndex);
   const { companyContacts = {}, savedJobs = [] } = await new Promise(r =>
     chrome.storage.local.get({ companyContacts: {}, savedJobs: [] }, r));
   const contacts = companyContacts[companyName] || [];
   const contact = contacts[contactIndex];
-  if (!contact) { alert('איש הקשר לא נמצא'); return; }
+  if (!contact) {
+    console.warn('[LJM popup] ✉️ aborted — contact not found at', companyName, contactIndex);
+    alert('איש הקשר לא נמצא');
+    return;
+  }
 
   // Pick the most relevant job for this company — prefer "match", then "maybe", then any.
   const companyJobs = savedJobs.filter(j => (j.company || '').trim() === (companyName || '').trim());
@@ -767,14 +787,27 @@ async function onDraftMessageClick(companyName, contactIndex) {
     `.contact-item[data-company="${CSS.escape(companyName)}"][data-contact-index="${contactIndex}"]`
   );
   const btn = item && item.querySelector('.contact-draft-msg');
+  console.log('[LJM popup] ✉️ item lookup:', !!item, 'btn:', !!btn,
+    'hasDraft:', !!(contact && contact.draftMessage));
+  if (!item) {
+    console.warn('[LJM popup] ✉️ aborted — contact-item not in DOM. Possible race with re-render.');
+    return;
+  }
 
   // Ensure a panel exists.
-  let panel = item && item.querySelector('.draft-message-panel');
-  if (item && !panel) {
+  let panel = item.querySelector('.draft-message-panel');
+  if (!panel) {
     panel = document.createElement('div');
     panel.className = 'draft-message-panel';
     item.appendChild(panel);
   }
+
+  // Remember that this contact's draft panel is open — without this, the
+  // first storage write (AI persists the draft → companyContacts changes →
+  // loadAll re-renders the tbody → panel disappears mid-flow). After
+  // re-render we re-trigger this function from `restoreOpenDraftPanels`.
+  expandedDraftPanels.add(companyName + '::' + contactIndex);
+  savePopupUiState();
 
   // FAST PATH: contact already has a saved draft → render immediately, no AI.
   // This is the synced version (could have been authored in popup OR Telegram).
@@ -790,6 +823,14 @@ async function onDraftMessageClick(companyName, contactIndex) {
     if (d) d.open = true;
     const s = document.getElementById('ai-settings-status');
     if (s) s.textContent = 'הזן API key תחילה';
+    // Visible feedback inside the panel too — otherwise the click looks
+    // like it did nothing (the panel was created but is empty until AI runs).
+    if (panel) panel.innerHTML =
+      '<div class="draft-message-error">⚠ אין API key — פתחתי את הגדרות AI למעלה כדי שתזין אותו.</div>';
+    // Drop the open flag so the empty/error panel doesn't get auto-reinjected
+    // on every subsequent re-render.
+    expandedDraftPanels.delete(companyName + '::' + contactIndex);
+    savePopupUiState();
     return;
   }
   if (btn) { btn.disabled = true; btn.textContent = '⏳'; }
@@ -1158,6 +1199,111 @@ function _buildSubmittedByMap(jobs, companyContacts) {
   return map;
 }
 
+// Render the CV row HTML for a single saved job — either an "upload"
+// placeholder (when there's no stored CV) or a "ready" view showing the
+// file metadata + download/delete buttons (when one is stored).
+function _renderJobCvRowHTML(jobId, cvRecord) {
+  if (cvRecord && cvRecord.data) {
+    const sizeKb = Math.round((cvRecord.size || 0) / 1024);
+    const when = cvRecord.uploadedAt ? formatDate(cvRecord.uploadedAt) : '';
+    return `
+      <div class="job-cv-ready">
+        <span class="job-cv-icon">📎</span>
+        <span class="job-cv-label">קו"ח שמורים${cvRecord.fileName ? ' · ' + escapeHtml(cvRecord.fileName) : ''}${sizeKb ? ' · ' + sizeKb + ' KB' : ''}${when ? ' · הועלה ' + escapeHtml(when) : ''}</span>
+        <button class="job-cv-download" data-job-id="${escapeHtml(jobId)}" type="button" title="הורד את הקובץ ל-Downloads/קורות חיים/<שם המשרה>/MoshikYifrah-CV.pdf">⬇️ הורד</button>
+        <button class="job-cv-delete" data-job-id="${escapeHtml(jobId)}" type="button" title="מחק את הקובץ השמור">🗑️ מחק</button>
+      </div>
+    `;
+  }
+  return `
+    <label class="job-cv-upload" title="העלה PDF של קורות חיים — יישמר עד שתבחר להוריד אותו">
+      <span class="job-cv-upload-text">📎 העלה קו"ח (PDF)</span>
+      <input class="job-cv-input" type="file" accept="application/pdf,.pdf" data-job-id="${escapeHtml(jobId)}" hidden>
+    </label>
+  `;
+}
+
+// Populate every `.job-cv-row` placeholder rendered by render() with the
+// current upload/ready UI sourced from `jobCvs` in storage. Called after
+// each render finishes so all matched/submitted rows pick up live state.
+function _renderJobCvRows() {
+  const wraps = tbody.querySelectorAll('.job-cv-row');
+  if (!wraps.length) return;
+  chrome.storage.local.get({ jobCvs: {} }, ({ jobCvs }) => {
+    for (const wrap of wraps) {
+      const jobId = wrap.dataset.jobId;
+      if (!jobId) continue;
+      wrap.innerHTML = _renderJobCvRowHTML(jobId, jobCvs[jobId] || null);
+    }
+  });
+}
+
+// Sanitize a string for use as a folder/file segment in the user's Downloads
+// directory. Strips characters Chrome's downloads API rejects (`< > : " / \\ |
+// ? *` plus control chars) and collapses whitespace. Keeps Hebrew + Latin
+// letters intact.
+function _sanitizeDownloadSegment(s) {
+  return String(s || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+|\.+$/g, '') // no leading / trailing dots (Windows reserved)
+    .trim()
+    .slice(0, 100); // chromium caps each segment; be safe
+}
+
+// Download a stored CV — saved into:
+//   Downloads/קורות חיים/<sanitized job title>/MoshikYifrah-CV.pdf
+// Chrome's `chrome.downloads.download` API accepts a relative `filename` with
+// subdirectories; the user's default Downloads folder is the root. We pass
+// the dataUrl (base64-encoded PDF stored in chrome.storage.local) directly.
+function onJobCvDownload(jobId) {
+  if (!jobId) return;
+  chrome.storage.local.get({ jobCvs: {}, savedJobs: [] }, ({ jobCvs, savedJobs }) => {
+    const rec = jobCvs[jobId];
+    if (!rec || !rec.data) {
+      alert('לא נמצא קובץ קו"ח שמור לכרטיסייה הזו.');
+      return;
+    }
+    const job = (savedJobs || []).find(j => j.id === jobId);
+    const titleRaw = (job && job.title) || 'משרה ללא שם';
+    const companyRaw = (job && job.company) || '';
+    // Folder name: "<company> - <title>" when both are known, otherwise
+    // just whichever exists. Reads well in Explorer and groups visually
+    // by company when sorted alphabetically.
+    const folderRaw = companyRaw
+      ? `${companyRaw} - ${titleRaw}`
+      : titleRaw;
+    const folderSeg = _sanitizeDownloadSegment(folderRaw);
+    const filename = `קורות חיים/${folderSeg}/MoshikYifrah-CV.pdf`;
+    chrome.downloads.download({
+      url: rec.data,        // data: URL — Chrome accepts these directly
+      filename,
+      saveAs: false,        // download silently into the targeted folder
+      conflictAction: 'overwrite' // replace existing file instead of creating " (1)" duplicates
+    }, (downloadId) => {
+      if (chrome.runtime.lastError) {
+        console.warn('[LJM popup] CV download failed:', chrome.runtime.lastError.message);
+        alert('שגיאת הורדה: ' + chrome.runtime.lastError.message);
+        return;
+      }
+      console.log('[LJM popup] CV downloading as', filename, '· downloadId=', downloadId);
+    });
+  });
+}
+
+// Delete a stored CV after confirmation.
+function onJobCvDelete(jobId) {
+  if (!jobId) return;
+  if (!confirm('למחוק את קובץ קורות החיים השמור לכרטיסייה הזו?')) return;
+  chrome.storage.local.get({ jobCvs: {} }, ({ jobCvs }) => {
+    delete jobCvs[jobId];
+    chrome.storage.local.set({ jobCvs }, () => {
+      console.log('[LJM popup] CV deleted for job', jobId);
+      // loadAll fires on storage change → re-render shows the upload control again.
+    });
+  });
+}
+
 // Render the inline message-history panel HTML for a contact (already-sorted
 // `history` array). Each entry: { type, jobId, jobTitle, jobCompany, date }.
 function _renderMessageHistoryPanelHTML(history) {
@@ -1224,23 +1370,29 @@ function loadAll() {
     const backfilledCompanies = backfillCompanies(deduped.jobs);
     const notifs = Array.isArray(notifications) ? notifications : [];
     const unseenCount = notifs.filter(n => !n.seen).length;
-    // Split matched jobs into "still pending" (matched tab) and "CV submitted"
-    // (submitted tab) based on whether ANY contact at the job's company has
-    // cvSubmittedFor.jobId === job.id. The "submittedByMap" maps jobId →
-    // [contact, ...] so the submitted-tab renderer can label each row with
-    // the responsible contact(s).
+    // Split saved jobs across the four job-related tabs:
+    //   - submitted: any contact at this job's company has cvSubmittedFor.jobId === job.id
+    //   - parked: user marked the job as "לא רלוונטי כרגע" (notRelevantAt is set)
+    //   - matched: everything else
+    // Submitted takes priority over parked (so a parked-then-submitted job
+    // moves to submitted). Notifications & rejected tabs use their own data.
     const submittedByMap = _buildSubmittedByMap(deduped.jobs, companyContacts);
     const submittedJobs = deduped.jobs.filter(j => submittedByMap.has(j.id));
-    const matchedJobs = deduped.jobs.filter(j => !submittedByMap.has(j.id));
+    const parkedJobs = deduped.jobs.filter(j =>
+      !submittedByMap.has(j.id) && j.notRelevantAt);
+    const matchedJobs = deduped.jobs.filter(j =>
+      !submittedByMap.has(j.id) && !j.notRelevantAt);
     const finalize = () => {
       // Update tab counts
       const matchCount = document.getElementById('tab-matched-count');
       const rejCount = document.getElementById('tab-rejected-count');
       const submitCount = document.getElementById('tab-submitted-count');
+      const parkedCount = document.getElementById('tab-parked-count');
       const notifCount = document.getElementById('tab-notifications-count');
       if (matchCount) matchCount.textContent = String(matchedJobs.length);
       if (rejCount) rejCount.textContent = String((rejectedJobsCache || []).length);
       if (submitCount) submitCount.textContent = String(submittedJobs.length);
+      if (parkedCount) parkedCount.textContent = String(parkedJobs.length);
       if (notifCount) {
         notifCount.textContent = String(unseenCount);
         notifCount.classList.toggle('has-unseen', unseenCount > 0);
@@ -1253,9 +1405,22 @@ function loadAll() {
         renderNotifications(notifs);
       } else if (currentTab === 'submitted') {
         render(submittedJobs, companyContacts, blockedJobIds, { mode: 'submitted', submittedByMap });
+      } else if (currentTab === 'parked') {
+        render(parkedJobs, companyContacts, blockedJobIds, { mode: 'parked' });
       } else {
         render(matchedJobs, companyContacts, blockedJobIds, { mode: 'matched' });
       }
+      // Restore any draft-message panels the user had open before this
+      // re-render. Without this, an AI persisting a draft would visibly
+      // close the panel mid-flow because the dynamically-appended
+      // .draft-message-panel div is wiped when the contact row is rebuilt.
+      // Multiple delays: catch sync render + any late DOM additions.
+      setTimeout(_restoreOpenDraftPanels, 0);
+      setTimeout(_restoreOpenDraftPanels, 150);
+      setTimeout(_restoreOpenDraftPanels, 400);
+      // Populate every `.job-cv-row` placeholder with the live CV state
+      // (upload control if empty, download/delete view if a file is stored).
+      setTimeout(_renderJobCvRows, 0);
     };
     if (deduped.changed || backfilledCompanies) {
       chrome.storage.local.set({ savedJobs: deduped.jobs }, finalize);
@@ -1386,6 +1551,20 @@ async function reEvaluateRejectedJob(key) {
 
 function renderNotifications(notifications) {
   tbody.innerHTML = '';
+  // DESCENDING by ts (push time). This achieves the user's expectation:
+  //
+  // - ACROSS batches: a newer refresh batch (higher ts) appears at the TOP
+  //   of the panel, older batches below.
+  // - WITHIN a single batch: the scan walks LinkedIn's connections page
+  //   TOP-DOWN, so the NEWEST LinkedIn acceptance is pushed FIRST (lowest ts
+  //   in the batch) and the OLDEST LinkedIn acceptance is pushed LAST
+  //   (highest ts in the batch). Sorting DESC therefore puts the OLDER
+  //   LinkedIn connection above the NEWER one within the batch — which
+  //   matches "the person who connected first on LinkedIn appears first".
+  //
+  // Example: scan picks up Nicole (June 10), Omri (June 9), Doron (June 8)
+  // in that order. ts: Nicole < Omri < Doron. Display top-down: Doron,
+  // Omri, Nicole. So Omri appears before Nicole, as expected.
   const sorted = [...notifications].sort((a, b) => (b.ts || 0) - (a.ts || 0));
   // Split by type: connections vs. messages. Anything else goes into the
   // connections bucket as a fallback (legacy entries without a type).
@@ -1677,6 +1856,9 @@ function render(jobs, contactsByCompany, blockedJobIds, opts) {
   if (mode === 'submitted') {
     counter.textContent = `סה"כ ${jobs.length} משרות שהוגשו אליהן קו"ח`;
     if (emptyState) emptyState.textContent = 'עוד לא הוגשו קורות חיים. לחץ "קו"ח הוגשו" באיש קשר כדי להעביר משרה לכאן.';
+  } else if (mode === 'parked') {
+    counter.textContent = `סה"כ ${jobs.length} משרות לא רלוונטיות כרגע`;
+    if (emptyState) emptyState.textContent = 'אין משרות פה. לחץ ⏸ במשרה ב"מתאימות" כדי לפרק אותה לכאן — תישמר בשקט (וגם תדלג על AI אם תופיע שוב ב-LinkedIn) עד שתחזיר אותה.';
   } else {
     counter.textContent = `סה"כ ${jobs.length} משרות שמורות` + (blockedCount ? ` · ${blockedCount} חסומות` : '');
     if (emptyState) emptyState.textContent = 'אין משרות שמורות עדיין. כשהתוסף יזהה משרה מתאימה היא תיווסף לכאן אוטומטית.';
@@ -1748,16 +1930,30 @@ function render(jobs, contactsByCompany, blockedJobIds, opts) {
       const dateLabel = latestDate ? `<div class="submitted-by-date">${escapeHtml(formatStatusDate(new Date(latestDate).toISOString()))}</div>` : '';
       submittedByCell = `<td class="submitted-by"><bdi>${names || '—'}</bdi>${dateLabel}</td>`;
     }
+    // Parked-tab extra column: when the job was moved aside.
+    let parkedAtCell = '';
+    if (mode === 'parked') {
+      const parkedLabel = job.notRelevantAt
+        ? escapeHtml(formatStatusDate(job.notRelevantAt))
+        : '—';
+      parkedAtCell = `<td class="parked-at">${parkedLabel}</td>`;
+    }
+    // Per-mode action button: park (matched) / unpark (parked).
+    const parkActionBtn = (mode === 'parked')
+      ? `<button class="row-unpark" data-id="${escapeHtml(job.id)}" title="החזר למשרות המתאימות">↩</button>`
+      : `<button class="row-park" data-id="${escapeHtml(job.id)}" title="לא רלוונטי כרגע — הסתר מ-מתאימות (נשמר בשקט, לא ייסרק שוב)">⏸</button>`;
     tr.innerHTML = `
       <td class="company">${companyCell}</td>
       ${postedCell}
       <td class="title">${titleInner}${summaryChevron}</td>
       <td class="contacts-cell">${contactsBtn}</td>
       ${submittedByCell}
+      ${parkedAtCell}
       <td class="row-actions">
         <!-- "🤖🔄 הערך מחדש" is rejected-tab only — for matched jobs the AI
              summary already reflects the latest profile, no need to re-run. -->
 
+        ${parkActionBtn}
         <button class="row-block" data-id="${escapeHtml(job.id)}" title="סמן כלא מתאימה (לא תישמר שוב)">🚫</button>
         <button class="row-delete" data-id="${escapeHtml(job.id)}" title="מחק משרה">×</button>
       </td>
@@ -1772,7 +1968,7 @@ function render(jobs, contactsByCompany, blockedJobIds, opts) {
         ? ai.technologies.map(t => `<span class="tech-chip" dir="ltr">${escapeHtml(t)}</span>`).join(' ')
         : '<span class="summary-empty">— לא זוהו —</span>';
       summaryTr.innerHTML = `
-        <td colspan="${mode === 'submitted' ? 6 : 5}">
+        <td colspan="${(mode === 'submitted' || mode === 'parked') ? 6 : 5}">
           <div class="summary-panel">
             <div class="summary-field"><strong>שנות ניסיון:</strong> ${escapeHtml(ai.yearsRequired || '— לא צוין —')}</div>
             <div class="summary-field"><strong>טכנולוגיות:</strong> ${techs}</div>
@@ -1784,6 +1980,10 @@ function render(jobs, contactsByCompany, blockedJobIds, opts) {
                       data-job-id="${escapeHtml(job.id)}"
                       title="סורק את ${escapeHtml(company || job.company || '')} ב-theworker.co.il ומציג שאלות מראיונות שאחרים נשאלו בחברה (מתאים את עצמו לתפקיד שלך). דורש חשבון מחובר באתר.">❓ שאלות ראיון</button>
               <div class="interview-questions-panel" data-job-id="${escapeHtml(job.id)}"></div>
+            </div>
+            <div class="job-cv-row" data-job-id="${escapeHtml(job.id)}" data-job-title="${escapeHtml(job.title || '')}">
+              <!-- The CV upload/download/delete UI is injected by _renderJobCvRow
+                   from storage state on every render. Placeholder until then. -->
             </div>
           </div>
         </td>
@@ -1906,7 +2106,7 @@ function render(jobs, contactsByCompany, blockedJobIds, opts) {
         : '<div class="contacts-empty">לא הוספת עדיין אנשי קשר לחברה זו</div>';
 
       expandedTr.innerHTML = `
-        <td colspan="${mode === 'submitted' ? 6 : 5}">
+        <td colspan="${(mode === 'submitted' || mode === 'parked') ? 6 : 5}">
           <div class="contacts-panel">
             <div class="contacts-top-actions">
               ${autoBtn}
@@ -1923,7 +2123,7 @@ function render(jobs, contactsByCompany, blockedJobIds, opts) {
               <span class="contacts-refresh-status" data-company="${escapeHtml(company)}"></span>
             </div>
             <form class="add-contact-form" data-job-id="${escapeHtml(job.id)}" data-company="${escapeHtml(company)}">
-              <input type="text" placeholder="שם איש קשר חדש" required maxlength="80">
+              <input type="text" placeholder="שם איש קשר או קישור פרופיל LinkedIn" required maxlength="500" title="הקלד שם וצור איש קשר חדש — או הדבק קישור פרופיל (linkedin.com/in/...) ונחלץ אוטומטית שם, תמונה, ותפקיד">
               <button type="submit">הוסף</button>
             </form>
           </div>
@@ -1959,6 +2159,34 @@ function blockJob(id) {
     const updatedJobs = savedJobs.filter(j => j.id !== id);
     const updatedBlocks = blockedJobIds.includes(id) ? blockedJobIds : [...blockedJobIds, id];
     chrome.storage.local.set({ savedJobs: updatedJobs, blockedJobIds: updatedBlocks });
+  });
+}
+
+// Park a saved job: hide it from "מתאימות" but keep it in storage so the
+// cached-AI path in content.js skips re-evaluation if it shows up on
+// LinkedIn again. Sets `notRelevantAt` (ISO timestamp) on the job record.
+function parkJob(id) {
+  if (!id) return;
+  chrome.storage.local.get({ savedJobs: [] }, ({ savedJobs }) => {
+    const idx = savedJobs.findIndex(j => j.id === id);
+    if (idx < 0) return;
+    savedJobs[idx].notRelevantAt = new Date().toISOString();
+    chrome.storage.local.set({ savedJobs }, () => {
+      console.log('[LJM popup] parked job', id, savedJobs[idx].title);
+    });
+  });
+}
+
+// Unpark a job — drop `notRelevantAt` so it shows up in "מתאימות" again.
+function unparkJob(id) {
+  if (!id) return;
+  chrome.storage.local.get({ savedJobs: [] }, ({ savedJobs }) => {
+    const idx = savedJobs.findIndex(j => j.id === id);
+    if (idx < 0) return;
+    delete savedJobs[idx].notRelevantAt;
+    chrome.storage.local.set({ savedJobs }, () => {
+      console.log('[LJM popup] unparked job', id, savedJobs[idx].title);
+    });
   });
 }
 
@@ -2623,6 +2851,14 @@ tbody.addEventListener('click', (e) => {
     blockContactFromCompany(t.dataset.company, parseInt(t.dataset.index));
     return;
   }
+  if (t.matches('.job-cv-download')) {
+    onJobCvDownload(t.dataset.jobId);
+    return;
+  }
+  if (t.matches('.job-cv-delete')) {
+    onJobCvDelete(t.dataset.jobId);
+    return;
+  }
   if (t.matches('.contact-edit-url')) {
     editContactProfileUrl(t.dataset.company, parseInt(t.dataset.index));
     return;
@@ -2790,6 +3026,11 @@ tbody.addEventListener('click', (e) => {
     const panel = t.closest('.draft-message-panel');
     const item = panel && panel.closest('.contact-item');
     if (item) {
+      // Drop the open-state flag so the re-injection logic doesn't re-create
+      // the panel on the next loadAll() (which would visibly "snap back").
+      const key = item.dataset.company + '::' + item.dataset.contactIndex;
+      expandedDraftPanels.delete(key);
+      savePopupUiState();
       saveContactDraft(item.dataset.company, parseInt(item.dataset.contactIndex), { showFeedback: false })
         .finally(() => { if (panel) panel.remove(); });
     } else if (panel) {
@@ -2839,6 +3080,14 @@ tbody.addEventListener('click', (e) => {
     }
     return;
   }
+  if (t.matches('.row-park')) {
+    parkJob(t.dataset.id);
+    return;
+  }
+  if (t.matches('.row-unpark')) {
+    unparkJob(t.dataset.id);
+    return;
+  }
   if (t.matches('.edit-company')) {
     const row = t.closest('tr');
     const cell = row && row.querySelector('.company');
@@ -2857,22 +3106,134 @@ tbody.addEventListener('change', (e) => {
   }
 });
 
+// CV upload — file picker change event (bubbles, so we capture at tbody).
+tbody.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.matches('.job-cv-input')) {
+    const jobId = t.dataset.jobId;
+    const file = t.files && t.files[0];
+    if (!jobId || !file) return;
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+      alert('יש להעלות קובץ PDF בלבד.');
+      t.value = '';
+      return;
+    }
+    if (file.size > 4.5 * 1024 * 1024) {
+      // chrome.storage.local has a 5MB-per-item soft limit; leave headroom.
+      alert('הקובץ גדול מדי. גודל מקסימלי: 4.5MB.');
+      t.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result; // "data:application/pdf;base64,..."
+      chrome.storage.local.get({ jobCvs: {} }, ({ jobCvs }) => {
+        jobCvs[jobId] = {
+          fileName: file.name,
+          size: file.size,
+          mime: 'application/pdf',
+          data: dataUrl,
+          uploadedAt: new Date().toISOString()
+        };
+        chrome.storage.local.set({ jobCvs }, () => {
+          console.log('[LJM popup] CV stored for job', jobId, '·', file.name, file.size, 'bytes');
+          // loadAll will fire from onChanged and re-render the row.
+        });
+      });
+    };
+    reader.onerror = () => alert('שגיאה בקריאת הקובץ.');
+    reader.readAsDataURL(file);
+    return;
+  }
+});
+
 tbody.addEventListener('submit', (e) => {
   if (e.target.matches('.add-contact-form')) {
     e.preventDefault();
     const company = e.target.dataset.company;
     const jobId = e.target.dataset.jobId;
     const input = e.target.querySelector('input');
-    const name = input.value.trim();
-    if (name) {
-      // expandedCompanies stores jobIds (per-job expansion). Keep THIS job
-      // open after the add-contact form re-renders.
-      if (jobId) expandedCompanies.add(jobId);
-      addContact(company, name);
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const value = input.value.trim();
+    if (!value) return;
+    // expandedCompanies stores jobIds (per-job expansion). Keep THIS job
+    // open after the add-contact form re-renders.
+    if (jobId) expandedCompanies.add(jobId);
+    // Detect a LinkedIn profile URL — paste a /in/<slug> link to auto-import
+    // name, photo, and headline from the profile page. Otherwise treat the
+    // input as a plain new-contact name.
+    const urlMatch = value.match(/https?:\/\/(?:[a-z]{2,4}\.)?linkedin\.com\/in\/[^\s?#]+/i);
+    if (urlMatch) {
+      importContactFromProfileUrl(company, urlMatch[0], submitBtn, input);
+    } else {
+      addContact(company, value);
       input.value = '';
     }
   }
 });
+
+// Open the LinkedIn profile in a background tab, let content.js extract
+// name/photo/headline, then add the resulting contact to companyContacts.
+// While the round-trip is in flight, lock the form and flash status text.
+async function importContactFromProfileUrl(company, profileUrl, submitBtn, input) {
+  const origSubmitText = submitBtn ? submitBtn.textContent : '';
+  if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '⏳ מייבא...'; }
+  if (input) input.disabled = true;
+  const reset = (msg) => {
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = msg || origSubmitText; }
+    if (input) input.disabled = false;
+    if (msg && submitBtn) setTimeout(() => { submitBtn.textContent = origSubmitText; }, 2500);
+  };
+  try {
+    const result = await new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: 'IMPORT_CONTACT_FROM_PROFILE', company, profileUrl },
+        (resp) => {
+          if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+          else resolve(resp);
+        });
+    });
+    if (!result || !result.ok) {
+      console.warn('[LJM popup] profile-import failed:', result && result.error);
+      reset('✗ שגיאה');
+      alert('יבוא נכשל: ' + ((result && result.error) || 'unknown'));
+      return;
+    }
+    // Got the data — append a new contact with all extracted fields.
+    chrome.storage.local.get({ companyContacts: {} }, ({ companyContacts }) => {
+      if (!companyContacts[company]) companyContacts[company] = [];
+      const exists = companyContacts[company].some(c => {
+        const sa = (c.profileUrl || '').match(/\/in\/([^/?#]+)/i);
+        const sb = (result.profileUrl || '').match(/\/in\/([^/?#]+)/i);
+        if (sa && sb && sa[1].toLowerCase() === sb[1].toLowerCase()) return true;
+        return c.name && result.name && c.name.toLowerCase().trim() === result.name.toLowerCase().trim();
+      });
+      if (exists) {
+        reset('· כבר קיים');
+        if (input) input.value = '';
+        return;
+      }
+      const now = new Date().toISOString();
+      companyContacts[company].push({
+        name: result.name || '(ללא שם)',
+        addedAt: now,
+        profileUrl: result.profileUrl || profileUrl,
+        headline: result.headline || '',
+        photoUrl: result.photoUrl || '',
+        status: { connectSent: true, connectAccepted: false, messageSent: false, messageReplied: false, cvSubmitted: false },
+        statusDates: { connectSent: now, connectAccepted: null, messageSent: null, messageReplied: null, cvSubmitted: null }
+      });
+      chrome.storage.local.set({ companyContacts }, () => {
+        reset('✓ נוסף');
+        if (input) input.value = '';
+      });
+    });
+  } catch (e) {
+    console.error('[LJM popup] importContactFromProfileUrl threw:', e);
+    reset('✗ שגיאה');
+    alert('יבוא נכשל: ' + e.message);
+  }
+}
 
 exportBtn.addEventListener('click', exportCSV);
 clearBtn.addEventListener('click', clearAll);
@@ -2940,6 +3301,9 @@ if (refreshNotifBtn) refreshNotifBtn.addEventListener('click', async () => {
 chrome.storage.onChanged.addListener(changes => {
   if (changes.savedJobs || changes.companyContacts || changes.blockedJobIds ||
       changes.rejectedJobsCache || changes.notifications) loadAll();
+  // CV uploads/deletes are scoped to the per-job row; no need to rebuild the
+  // whole table — just refresh the CV cells in place.
+  if (changes.jobCvs) _renderJobCvRows();
   if (changes.mutualConnsResult) {
     const r = changes.mutualConnsResult.newValue;
     if (r) autoAddMutualConns(r);
@@ -3375,6 +3739,44 @@ async function initQuestionnaireUI() {
 // the user had open before closing the popup. Idempotent: skips jobs whose
 // cached questions are gone (e.g. after a 🗑️ reset) and removes them from
 // the open-set.
+// Re-inject draft-message panels for any contact whose key is in
+// `expandedDraftPanels`. Called after every loadAll() so a storage-driven
+// re-render (e.g. AI persists the draft → companyContacts changes → loadAll
+// re-creates contact rows from scratch) doesn't visually drop the panel.
+// Uses the FAST PATH of onDraftMessageClick — if the contact has a stored
+// `draftMessage`, the panel renders from storage without a new AI call.
+function _restoreOpenDraftPanels() {
+  if (!expandedDraftPanels.size) return;
+  chrome.storage.local.get({ companyContacts: {} }, ({ companyContacts }) => {
+    for (const key of [...expandedDraftPanels]) {
+      const idx = key.indexOf('::');
+      if (idx < 0) { expandedDraftPanels.delete(key); continue; }
+      const company = key.slice(0, idx);
+      const contactIndex = parseInt(key.slice(idx + 2), 10);
+      if (!company || !(contactIndex >= 0)) {
+        expandedDraftPanels.delete(key);
+        continue;
+      }
+      const contact = (companyContacts[company] || [])[contactIndex];
+      // Only restore from storage when a draft is already saved.
+      // If we restore while the original AI call is still running, we'd
+      // double-fire the AI request from the re-trigger and the user would
+      // get charged twice. The loading state is visually lost mid-flow in
+      // that edge case; the panel will re-appear (with content) the
+      // moment the in-flight AI call persists its result.
+      if (!contact || !contact.draftMessage) continue;
+      const item = tbody.querySelector(
+        `.contact-item[data-company="${CSS.escape(company)}"][data-contact-index="${contactIndex}"]`
+      );
+      if (!item) continue; // the row hasn't been rendered yet — next call will catch it
+      if (item.querySelector('.draft-message-panel')) continue; // already there
+      // Fire-and-forget — onDraftMessageClick is async but the fast path
+      // (stored draft) renders synchronously after the storage read.
+      onDraftMessageClick(company, contactIndex);
+    }
+  });
+}
+
 async function _restoreOpenInterviewPanels() {
   if (!expandedInterviewPanels.size) return;
   const { savedJobs = [] } = await new Promise(r =>
