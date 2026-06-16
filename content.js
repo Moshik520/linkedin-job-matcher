@@ -5004,6 +5004,426 @@ function extractInterviewQuestionEntries(maxCount = 10) {
   return results;
 }
 
+// ============================================================
+// ⭐ חברות נבחרות — per-company jobs scrape (Iteration 26)
+// Triggered by the `pendingCompanyJobsScrape` intent set by background.js.
+// State machine:
+//   - On /company/<slug>/jobs/: scroll-load cards → extract jobIds →
+//     filter to unseen (vs savedJobs + rejectedJobsCache) → cap at 20 →
+//     persist `companyJobsScrapeProgress` → navigate to first /jobs/view/.
+//   - On /jobs/view/<id>/: wait ~9s for the existing analyze() → extractJob()
+//     → handleJob() pipeline to save/reject the job, then advance cursor →
+//     either navigate to the next jobId OR write `companyJobsScrapeResult`
+//     when the queue is exhausted.
+// Per-job timeout is generous because analyze() debounce + AI call can take
+// 8s on slow runs. The whole scrape is bounded by background.js (~6 min).
+// ============================================================
+let _companyJobsTickInFlight = false;
+const COMPANY_JOBS_SCRAPE_NAV_DEBOUNCE_MS = 3_000;
+// LinkedIn geographic id for Israel — applied to every company-jobs scrape
+// so the scan covers only Israel-based positions (matches the user's job-
+// search scope; a DealHub Worldwide result returns USA/UK roles too).
+const COMPANY_JOBS_SCRAPE_GEO_ID = '101620260';
+const COMPANY_JOBS_SCRAPE_GEO_NAME = 'Israel';
+// When set, startDeepScan() filters its card list to only cards belonging to
+// the target company. Avoids polluting savedJobs with "Top job picks for you"
+// recommendations interleaved into a company-filtered jobs-search page.
+// Shape: { slug: 'dealhub-ai', name: 'DealHub.ai', normalizedKeys: ['dealhubai', 'dealhub'] }
+let _activeCompanyJobsScrapeFilter = null;
+// LinkedIn paginates /jobs/search/ at 25 results per page (offset via
+// &start=N). Cap the company-jobs scrape at 5 pages = 125 jobs — far more
+// than any company will have for junior-level roles.
+const COMPANY_JOBS_SCRAPE_MAX_PAGES = 5;
+const COMPANY_JOBS_SCRAPE_PAGE_SIZE = 25;
+
+async function runCompanyJobsScrape() {
+  // CRITICAL: only run in the top frame. content.js is injected into iframes
+  // too (all_frames:true), and from an iframe location.assign() would navigate
+  // the IFRAME — not the parent — and the URL we'd compute against
+  // window.location is the iframe's URL (e.g. merchantpool1.linkedin.com/...
+  // beacon endpoint), which corrupts the &start= pagination math.
+  if (!isTopFrame) return false;
+  if (_companyJobsTickInFlight) return false;
+  _companyJobsTickInFlight = true;
+  try {
+    return await _runCompanyJobsScrapeImpl();
+  } catch (e) {
+    console.error('[LJM company-jobs] tick threw:', e);
+    return false;
+  } finally {
+    _companyJobsTickInFlight = false;
+  }
+}
+
+async function _runCompanyJobsScrapeImpl() {
+  // Bail fast if no intent in storage. This runs on EVERY analyze() tick on
+  // EVERY LinkedIn page — keep the early-out cheap.
+  const { pendingCompanyJobsScrape: intent } = await new Promise(r =>
+    chrome.storage.local.get({ pendingCompanyJobsScrape: null }, r));
+  if (!intent || !intent.slug) return false;
+  if (Date.now() - (intent.ts || 0) > 20 * 60_000) {
+    console.warn('[LJM company-jobs] intent stale (>20min), clearing');
+    _activeCompanyJobsScrapeFilter = null;
+    await new Promise(r => chrome.storage.local.set({
+      pendingCompanyJobsScrape: null,
+      companyJobsScrapeProgress: null,
+      companyJobsScrapeResult: { ok: false, slug: intent.slug, error: 'stale-intent', ts: Date.now() }
+    }, r));
+    return false;
+  }
+  if (_scanPaused) {
+    console.warn('[LJM company-jobs] global scan-paused — aborting scrape');
+    _activeCompanyJobsScrapeFilter = null;
+    await _writeCompanyJobsResult(intent.slug, false, [], 'scan-paused');
+    return false;
+  }
+
+  const { companyJobsScrapeProgress: progress } = await new Promise(r =>
+    chrome.storage.local.get({ companyJobsScrapeProgress: null }, r));
+
+  // ============ INIT phase ============
+  if (!progress || progress.slug !== intent.slug) {
+    // LinkedIn redesign (2024+): /company/<slug>/jobs/ now shows a
+    // recommendation carousel WITHOUT data-job-id attributes. The full list
+    // lives at /jobs/search/?f_C=<numericCompanyId> behind a "Show all jobs →"
+    // link. State machine:
+    //   - If on /company/<slug>/jobs/: find the "Show all jobs" anchor, click
+    //     it (well, navigate to its href). Bail and wait for the next tick on
+    //     the new URL.
+    //   - If on /jobs/search/ with f_C= param: this is the actual jobs list.
+    //     Scroll, extract, queue, navigate to first job.
+    //   - Else: probably still loading — wait.
+    const expectedCompanyJobsPath = `/company/${intent.slug}/jobs/`;
+    const onCompanyJobsLanding = location.pathname === expectedCompanyJobsPath ||
+      location.pathname === expectedCompanyJobsPath.replace(/\/$/, '');
+    const onJobsSearch = location.pathname.startsWith('/jobs/search') &&
+      /[?&]f_C=/.test(location.search || '');
+
+    if (onCompanyJobsLanding) {
+      const showAll = _findShowAllJobsLink();
+      if (!showAll) {
+        // LinkedIn may still be lazy-rendering the section. Give it a tick
+        // before giving up — the analyze() poll will retry every ~2s.
+        console.log('[LJM company-jobs] on company landing, no "Show all jobs" yet — waiting');
+        return false;
+      }
+      // Debounce: don't fire the same navigation twice in a row when the page
+      // hasn't finished loading. Store the lastNavigateAt-on-landing marker.
+      const sinceNav = Date.now() - (intent._showAllNavAt || 0);
+      if (sinceNav < COMPANY_JOBS_SCRAPE_NAV_DEBOUNCE_MS) return false;
+      const showAllHrefRaw = showAll.href ||
+        (showAll.getAttribute('href') || '').replace(/^\//, 'https://www.linkedin.com/');
+      const showAllHref = _forceIsraelGeoFilter(showAllHrefRaw);
+      console.log('[LJM company-jobs] clicking "Show all jobs" (forced ' +
+        COMPANY_JOBS_SCRAPE_GEO_NAME + ') →', showAllHref);
+      await new Promise(r => chrome.storage.local.set({
+        pendingCompanyJobsScrape: { ...intent, _showAllNavAt: Date.now() }
+      }, r));
+      location.assign(showAllHref);
+      return true;
+    }
+
+    if (!onJobsSearch) {
+      // Probably in the middle of the show-all navigation, or LinkedIn
+      // redirected somewhere unexpected. Wait.
+      console.log('[LJM company-jobs] waiting for jobs-search URL · current=' + location.pathname + location.search);
+      return false;
+    }
+
+    // We're on /jobs/search/?f_C=<id>. Before starting the deep scan, make
+    // sure the URL carries the Israel geo filter — LinkedIn defaults to
+    // Worldwide which surfaces remote/US/UK roles for global companies and
+    // bloats the results with positions the user can't apply to.
+    const currentGeo = new URLSearchParams(location.search || '').get('geoId');
+    if (currentGeo !== COMPANY_JOBS_SCRAPE_GEO_ID) {
+      const sinceNav = Date.now() - (intent._geoForceNavAt || 0);
+      if (sinceNav >= COMPANY_JOBS_SCRAPE_NAV_DEBOUNCE_MS) {
+        const israelUrl = _forceIsraelGeoFilter(location.href);
+        console.log('[LJM company-jobs] enforcing ' + COMPANY_JOBS_SCRAPE_GEO_NAME +
+          ' geo filter (was geoId=' + (currentGeo || '(none)') + ') → ' + israelUrl);
+        await new Promise(r => chrome.storage.local.set({
+          pendingCompanyJobsScrape: { ...intent, _geoForceNavAt: Date.now() }
+        }, r));
+        location.assign(israelUrl);
+        return true;
+      }
+    }
+
+    // Reuse the existing deep-scan flow (walks every card, clicks, AI-evaluates,
+    // saves) and snapshot ids before starting so we can diff to learn what was new.
+    // Also activate the company-slug FILTER so startDeepScan skips the
+    // interleaved "Top job picks for you" recommendations.
+    const { savedJobs = [], rejectedJobsCache = [] } = await new Promise(r =>
+      chrome.storage.local.get({ savedJobs: [], rejectedJobsCache: [] }, r));
+    const preScanSavedIds = savedJobs.map(j => String(j.id));
+    const preScanRejectedIds = (rejectedJobsCache || []).map(r => String(r.jobId || ''));
+
+    // Page-offset bookkeeping: read the current &start= param so we know
+    // which LinkedIn page we're on (0 = page 1, 25 = page 2, ...).
+    const currentStart = parseInt(
+      new URLSearchParams(location.search || '').get('start') || '0', 10
+    ) || 0;
+
+    const newProgress = {
+      slug: intent.slug,
+      phase: 'deep-scanning',
+      preScanSavedIds,
+      preScanRejectedIds,
+      pageStart: currentStart,
+      cumulativeDiscoveredIds: [],
+      scanStartedAt: Date.now()
+    };
+    _activeCompanyJobsScrapeFilter = await _buildCompanyScrapeFilter(intent.slug);
+    await new Promise(r => chrome.storage.local.set({ companyJobsScrapeProgress: newProgress }, r));
+    console.log('[LJM company-jobs] starting deep scan on /jobs/search/?f_C=... · pageStart=' +
+      currentStart + ' · filter=' + JSON.stringify(_activeCompanyJobsScrapeFilter) +
+      ' · preScan: saved=' + preScanSavedIds.length + ', rejected=' + preScanRejectedIds.length);
+    if (!deepScanInProgress) {
+      startDeepScan().catch(e => console.error('[LJM company-jobs] deep-scan threw:', e));
+    } else {
+      console.log('[LJM company-jobs] deepScanInProgress already true — piggybacking');
+    }
+    return true;
+  }
+
+  // ============ DEEP-SCANNING phase ============
+  if (progress.phase === 'deep-scanning') {
+    if (deepScanInProgress) {
+      console.log('[LJM company-jobs] deep scan still in progress · waiting');
+      // Refresh the filter every tick in case content.js reloaded mid-scan.
+      if (!_activeCompanyJobsScrapeFilter || _activeCompanyJobsScrapeFilter.slug !== progress.slug) {
+        _activeCompanyJobsScrapeFilter = await _buildCompanyScrapeFilter(progress.slug);
+      }
+      return false;
+    }
+    // Deep scan finished. Diff vs the pre-scan snapshot to learn what's new.
+    const { savedJobs = [], rejectedJobsCache = [] } = await new Promise(r =>
+      chrome.storage.local.get({ savedJobs: [], rejectedJobsCache: [] }, r));
+    const preSaved = new Set(progress.preScanSavedIds || []);
+    const preRejected = new Set(progress.preScanRejectedIds || []);
+    const newSavedIds = savedJobs
+      .filter(j => !preSaved.has(String(j.id)))
+      .map(j => String(j.id));
+    const newRejectedIds = (rejectedJobsCache || [])
+      .filter(r => !preRejected.has(String(r.jobId || '')))
+      .map(r => String(r.jobId || ''))
+      .filter(Boolean);
+    const newThisPage = [...new Set([...newSavedIds, ...newRejectedIds])];
+    const cumulative = [...new Set([
+      ...(progress.cumulativeDiscoveredIds || []),
+      ...newThisPage
+    ])];
+    const pageNum = Math.floor((progress.pageStart || 0) / COMPANY_JOBS_SCRAPE_PAGE_SIZE) + 1;
+    console.log('[LJM company-jobs] page ' + pageNum + ' done · newThisPage=' +
+      newThisPage.length + ' (saved=' + newSavedIds.length + ', rejected=' + newRejectedIds.length +
+      ') · cumulative=' + cumulative.length);
+
+    // Stop conditions:
+    //   1. Cap reached — bail to keep the scrape bounded.
+    //   2. Page 2+ found 0 new jobs — we've passed the last company result.
+    if (pageNum >= COMPANY_JOBS_SCRAPE_MAX_PAGES) {
+      console.log('[LJM company-jobs] reached max pages (' + COMPANY_JOBS_SCRAPE_MAX_PAGES + ') — stopping');
+      _activeCompanyJobsScrapeFilter = null;
+      await _writeCompanyJobsResult(progress.slug, true, cumulative, null);
+      return true;
+    }
+    if (newThisPage.length === 0 && pageNum > 1) {
+      console.log('[LJM company-jobs] page ' + pageNum + ' added 0 new jobs — assuming end of results');
+      _activeCompanyJobsScrapeFilter = null;
+      await _writeCompanyJobsResult(progress.slug, true, cumulative, null);
+      return true;
+    }
+
+    // Navigate to next page. LinkedIn's pagination is via &start=<offset>.
+    const nextStart = (progress.pageStart || 0) + COMPANY_JOBS_SCRAPE_PAGE_SIZE;
+    const url = new URL(location.href);
+    url.searchParams.set('start', String(nextStart));
+    // Drop currentJobId so LinkedIn doesn't pin the right pane to a page-1 job.
+    url.searchParams.delete('currentJobId');
+    const nextUrl = url.toString();
+
+    // Re-snapshot with the LATEST storage state (page-1 jobs are now "preScan"
+    // for page 2's diff).
+    const newPreSaved = savedJobs.map(j => String(j.id));
+    const newPreRejected = (rejectedJobsCache || []).map(r => String(r.jobId || ''));
+    const updated = {
+      ...progress,
+      phase: 'navigating-to-next-page',
+      pageStart: nextStart,
+      preScanSavedIds: newPreSaved,
+      preScanRejectedIds: newPreRejected,
+      cumulativeDiscoveredIds: cumulative,
+      pageNavAt: Date.now()
+    };
+    await new Promise(r => chrome.storage.local.set({ companyJobsScrapeProgress: updated }, r));
+    console.log('[LJM company-jobs] navigating to page ' + (pageNum + 1) + ' → ' + nextUrl);
+    location.assign(nextUrl);
+    return true;
+  }
+
+  // ============ NAVIGATING-TO-NEXT-PAGE phase ============
+  // After we set location.assign() above, this tick fires once the new page
+  // has loaded. We detect arrival via the &start= param matching the
+  // expected pageStart, then flip back to 'deep-scanning' and fire startDeepScan.
+  if (progress.phase === 'navigating-to-next-page') {
+    const onJobsSearch = location.pathname.startsWith('/jobs/search') &&
+      /[?&]f_C=/.test(location.search || '');
+    const currentStart = parseInt(
+      new URLSearchParams(location.search || '').get('start') || '0', 10
+    ) || 0;
+    if (!onJobsSearch || currentStart !== progress.pageStart) {
+      // Still loading or LinkedIn rewrote the URL — wait for next tick.
+      // Bail after 15s to avoid an infinite wait.
+      if (Date.now() - (progress.pageNavAt || 0) > 15_000) {
+        console.warn('[LJM company-jobs] navigation to page seems stuck — finalizing with cumulative');
+        _activeCompanyJobsScrapeFilter = null;
+        await _writeCompanyJobsResult(progress.slug, true, progress.cumulativeDiscoveredIds || [], null);
+        return true;
+      }
+      return false;
+    }
+    // Re-snapshot to capture any background storage writes during navigation.
+    const { savedJobs = [], rejectedJobsCache = [] } = await new Promise(r =>
+      chrome.storage.local.get({ savedJobs: [], rejectedJobsCache: [] }, r));
+    const updated = {
+      ...progress,
+      phase: 'deep-scanning',
+      preScanSavedIds: savedJobs.map(j => String(j.id)),
+      preScanRejectedIds: (rejectedJobsCache || []).map(r => String(r.jobId || ''))
+    };
+    _activeCompanyJobsScrapeFilter = await _buildCompanyScrapeFilter(progress.slug);
+    await new Promise(r => chrome.storage.local.set({ companyJobsScrapeProgress: updated }, r));
+    console.log('[LJM company-jobs] arrived at page ' +
+      (Math.floor(currentStart / COMPANY_JOBS_SCRAPE_PAGE_SIZE) + 1) + ' — firing deep scan');
+    if (!deepScanInProgress) {
+      startDeepScan().catch(e => console.error('[LJM company-jobs] deep-scan threw:', e));
+    }
+    return true;
+  }
+
+  console.warn('[LJM company-jobs] unknown progress phase:', progress.phase);
+  return false;
+}
+
+async function _writeCompanyJobsResult(slug, ok, discoveredJobIds, error) {
+  console.log('[LJM company-jobs] writing result · slug=' + slug + ' · ok=' + ok +
+    ' · discovered=' + (discoveredJobIds || []).length + (error ? ' · error=' + error : ''));
+  await new Promise(r => chrome.storage.local.set({
+    pendingCompanyJobsScrape: null,
+    companyJobsScrapeProgress: null,
+    companyJobsScrapeResult: {
+      ok, slug,
+      discoveredJobIds: discoveredJobIds || [],
+      error: error || null,
+      ts: Date.now()
+    }
+  }, r));
+}
+
+// Normalize a name/slug/url to a lowercase alphanumeric key for fuzzy match.
+// "DealHub.ai" → "dealhubai" · "dealhub-ai" → "dealhubai" · "Wix" → "wix"
+function _normalizeCompanyKey(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+// Look up the selectedCompanies entry and build a filter the deep-scan can
+// use to drop non-target cards. We bundle the slug AND the display-name AS
+// WELL AS any variants (e.g. user typed "DealHub" but LinkedIn renders
+// "DealHub.ai") — each normalized via _normalizeCompanyKey — so the
+// substring/prefix match in _cardMatchesCompanyFilter has multiple chances.
+async function _buildCompanyScrapeFilter(slug) {
+  const { selectedCompanies = [] } = await new Promise(r =>
+    chrome.storage.local.get({ selectedCompanies: [] }, r));
+  const entry = (selectedCompanies || []).find(c => c.slug === slug);
+  const name = entry ? entry.name : slug;
+  const slugKey = _normalizeCompanyKey(slug);
+  const nameKey = _normalizeCompanyKey(name);
+  // Also strip a trailing -ai/-io/-co suffix from the slug — LinkedIn often
+  // collapses these in the canonical URL (`dealhub-ai` → `dealhub`).
+  const slugTrimKey = slugKey.replace(/(ai|io|co|inc|ltd)$/, '');
+  const normalizedKeys = [...new Set([slugKey, nameKey, slugTrimKey].filter(k => k && k.length >= 2))];
+  return { slug, name, normalizedKeys };
+}
+
+// Test whether a card belongs to the target company. Matches by:
+//   1. card.companyLink contains /company/<slug>/  (canonical)
+//   2. normalized card.company starts-with or is-contained-by any filter key
+//   3. extracted slug from card.companyLink normalized matches any key
+// The filter has multiple keys (slug + name + variants) to tolerate the many
+// ways LinkedIn renders the same company.
+function _cardMatchesCompanyFilter(card, filter) {
+  if (!card) return false;
+  const keys = filter.normalizedKeys || [];
+  if (keys.length === 0) return true; // permissive when filter is degenerate
+  const link = String(card.companyLink || '').toLowerCase();
+  // Strategy A: substring match on the company-page slug embedded in the link.
+  for (const k of keys) {
+    if (k && link.includes('/company/' + k)) return true;
+    if (k && link.includes('/company/' + k.replace(/(\d+)$/, ''))) return true;
+  }
+  // Strategy B: extract the slug between /company/ and the next / and compare
+  // normalized.
+  const m = link.match(/\/company\/([^/?#]+)/);
+  if (m) {
+    const linkKey = _normalizeCompanyKey(m[1]);
+    for (const k of keys) {
+      if (k && linkKey && (linkKey === k || linkKey.startsWith(k) || k.startsWith(linkKey))) return true;
+    }
+  }
+  // Strategy C: compare normalized card.company against filter keys.
+  const companyKey = _normalizeCompanyKey(card.company || '');
+  if (companyKey) {
+    for (const k of keys) {
+      if (!k) continue;
+      if (companyKey === k) return true;
+      if (companyKey.startsWith(k) || k.startsWith(companyKey)) return true;
+    }
+  }
+  return false;
+}
+
+// Force the Israel geo filter onto a jobs-search URL. LinkedIn's
+// /company/<slug>/jobs/ "Show all jobs" link defaults to Worldwide which
+// surfaces US/UK roles for global companies; we narrow it here so the
+// company-jobs scrape stays inside Israel. Idempotent — re-applying yields
+// the same URL, so pagination continues to use these params.
+function _forceIsraelGeoFilter(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.set('geoId', COMPANY_JOBS_SCRAPE_GEO_ID);
+    u.searchParams.set('location', COMPANY_JOBS_SCRAPE_GEO_NAME);
+    u.searchParams.set('distance', '25');
+    // Drop legacy filter keys that may pin the search to a different geo.
+    u.searchParams.delete('f_PP');
+    u.searchParams.delete('refresh');
+    return u.toString();
+  } catch (_) {
+    return rawUrl;
+  }
+}
+
+// Find the "Show all jobs →" anchor on /company/<slug>/jobs/ (and its Hebrew
+// equivalent "הצג את כל המשרות"). LinkedIn renders this as a link to
+// /jobs/search/?f_C=<numericCompanyId>&geoId=...&... so the f_C= heuristic
+// is a strong secondary signal even when the visible text doesn't match.
+function _findShowAllJobsLink() {
+  const anchors = deepQuerySelectorAll('a[href*="/jobs/search"]');
+  // First pass: anchors whose visible text says "Show all jobs" (or Hebrew).
+  for (const a of anchors) {
+    const text = ((a.innerText || a.textContent) || '').trim();
+    if (!text) continue;
+    if (/show all jobs/i.test(text)) return a;
+    if (/הצג את כל המשרות/.test(text)) return a;
+    if (/כל המשרות/.test(text)) return a;
+  }
+  // Second pass: any anchor with f_C= in the href is almost certainly it.
+  for (const a of anchors) {
+    const href = a.getAttribute('href') || '';
+    if (/[?&]f_C=/.test(href)) return a;
+  }
+  return null;
+}
+
 async function runTheWorkerScrape() {
   // Outer wrapper — catch ANYTHING so background never waits the full 35s on
   // a silent failure. The inner _runTheWorkerScrapeImpl does the actual work
@@ -7468,6 +7888,150 @@ function loadAiSettingsFromContent() {
   });
 }
 
+// Read the "N results" / "N משרות" / "N תוצאות" header LinkedIn renders at
+// the top of the jobs-search panel — gives us a concrete target so the
+// lazy-load loop knows when to stop. Returns null if not found.
+function _getExpectedJobCount() {
+  const els = deepQuerySelectorAll('h1, h2, h3, h4, div, span, small, p');
+  for (const el of els) {
+    const text = ((el.innerText || el.textContent) || '').trim();
+    if (!text || text.length > 40) continue;
+    const m = text.match(/^([\d,]+)\s*(results?|משרות|תוצאות|jobs?)\b/i);
+    if (m) {
+      const n = parseInt(m[1].replace(/[,٬]/g, ''), 10);
+      // Sanity: extension-related counts are usually <500 jobs at one company.
+      if (n > 0 && n < 5000) return n;
+    }
+  }
+  return null;
+}
+
+// Walk up from a card element to find the first scrollable ancestor —
+// LinkedIn renders the jobs list inside a fixed-height panel with its own
+// internal scroll, so window-level scroll doesn't trigger virtualised
+// load-more. We need the actual scroll container.
+function _findJobListScrollContainer() {
+  const cards = extractJobListCards();
+  if (cards.length === 0) return null;
+  let el = cards[0].cardEl;
+  while (el && el !== document.body) {
+    const cs = getComputedStyle(el);
+    if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
+        el.scrollHeight > el.clientHeight + 10) {
+      return el;
+    }
+    el = el.parentElement;
+  }
+  return null;
+}
+
+// LinkedIn's job-list panel is a virtualised infinite-scroll container — only
+// ~7-10 cards are rendered until the user scrolls. This helper forces every
+// card to render by repeatedly scrolling the LIST CONTAINER (NOT the window
+// or scrollIntoView — those don't trigger LinkedIn's virtual loader) to its
+// scrollHeight, waiting briefly, and re-counting. Exits when the count is
+// stable across 2 ticks (list fully materialised) or after MAX_LOOPS.
+async function _ensureAllJobListCardsLoaded(maxLoops = 20, waitMs = 700) {
+  let prevCount = -1;
+  let stableTicks = 0;
+  // Quick raw-DOM diagnostic so we can tell whether the gap is scroll-load
+  // vs filter-rejection.
+  const rawIdCount = (() => {
+    try {
+      return deepQuerySelectorAll('[data-job-id], [data-occludable-job-id]').length;
+    } catch (_) { return -1; }
+  })();
+  console.log('[LJM] _ensureAllJobListCardsLoaded · start · raw data-job-id elements in DOM: ' + rawIdCount);
+
+  const container = _findJobListScrollContainer();
+  console.log('[LJM] _ensureAllJobListCardsLoaded · scroll container: ' +
+    (container ? container.tagName + '.' + (container.className || '').slice(0, 60) : '(none — falling back to window scroll)'));
+
+  // Phase 1: walk the container's full scrollable height in half-viewport
+  // increments. This is what triggers LinkedIn's IntersectionObserver for
+  // every card position — just scrolling to scrollHeight only loads the FEW
+  // cards near the bottom, leaving virtualised placeholders elsewhere.
+  if (container) {
+    const step = Math.max(200, container.clientHeight * 0.5);
+    const totalHeight = container.scrollHeight;
+    console.log('[LJM] _ensureAllJobListCardsLoaded · walking container height=' +
+      totalHeight + ' in steps of ' + Math.round(step));
+    for (let pos = 0; pos < totalHeight + step; pos += step) {
+      try { container.scrollTop = pos; } catch (_) {}
+      // Also dispatch a wheel event — some LinkedIn loaders only react to
+      // user-like wheel deltas, not programmatic scrollTop changes.
+      try {
+        container.dispatchEvent(new WheelEvent('wheel', { deltaY: step, bubbles: true }));
+      } catch (_) {}
+      await new Promise(r => setTimeout(r, 300));
+    }
+  }
+
+  // Phase 2: now that the height has been walked, keep poking the bottom
+  // until we either hit the expected count from the page header, or the
+  // card count stabilises (when no expected count is available).
+  const expected = _getExpectedJobCount();
+  console.log('[LJM] _ensureAllJobListCardsLoaded · expected from header: ' +
+    (expected != null ? expected : '(not found)'));
+  for (let i = 0; i < maxLoops; i++) {
+    const cards = extractJobListCards();
+    // Success: reached the expected count (with a small slack for race
+    // conditions between extract + scroll).
+    if (expected && cards.length >= expected) {
+      console.log('[LJM] _ensureAllJobListCardsLoaded · reached expected ' + expected +
+        ' after ' + (i + 1) + ' ticks');
+      break;
+    }
+    if (cards.length === prevCount && cards.length > 0) {
+      stableTicks++;
+      // Without an expected count we trust stability. WITH an expected count,
+      // we keep pushing harder because LinkedIn's virtualiser can hold cards
+      // in placeholders longer than 2 ticks.
+      const stabilityBail = expected ? 5 : 2;
+      if (stableTicks >= stabilityBail) {
+        console.log('[LJM] _ensureAllJobListCardsLoaded · stable at ' + cards.length +
+          ' cards after ' + (i + 1) + ' ticks' +
+          (expected ? ' (expected ' + expected + ' — giving up)' : ''));
+        break;
+      }
+    } else {
+      stableTicks = 0;
+    }
+    prevCount = cards.length;
+    console.log('[LJM] lazy-load tick ' + i + ': ' + cards.length + ' cards' +
+      (expected ? ' / ' + expected + ' expected' : ''));
+
+    if (container) {
+      try {
+        container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
+      } catch (_) {
+        container.scrollTop = container.scrollHeight;
+      }
+      try {
+        container.dispatchEvent(new WheelEvent('wheel', { deltaY: 600, bubbles: true }));
+      } catch (_) {}
+    } else if (cards.length) {
+      const last = cards[cards.length - 1];
+      if (last && last.cardEl) {
+        try { last.cardEl.scrollIntoView({ block: 'end', behavior: 'instant' }); } catch (_) {}
+      }
+      try { window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' }); } catch (_) {}
+    }
+    await new Promise(r => setTimeout(r, waitMs));
+  }
+
+  // Reset scroll position so the deep-scan loop starts from the top.
+  if (container) {
+    try { container.scrollTo({ top: 0, behavior: 'instant' }); } catch (_) { container.scrollTop = 0; }
+  }
+  const finalCards = extractJobListCards();
+  if (finalCards.length && finalCards[0].cardEl) {
+    try { finalCards[0].cardEl.scrollIntoView({ block: 'start', behavior: 'instant' }); } catch (_) {}
+    await new Promise(r => setTimeout(r, 300));
+  }
+  console.log('[LJM] _ensureAllJobListCardsLoaded · final card count=' + finalCards.length);
+}
+
 async function startDeepScan() {
   const btn = document.getElementById('ljm-deep-scan-btn');
   if (deepScanInProgress) {
@@ -7502,10 +8066,41 @@ async function startDeepScan() {
     }
   }
 
+  // LinkedIn's job-list is a virtualised infinite-scroll container: only the
+  // first ~7-10 cards are rendered until you scroll. Without this pre-step,
+  // `extractJobListCards()` only sees the initial batch and the deep scan
+  // misses everything below the fold (e.g. company-filtered searches with
+  // 15+ results report "7 cards scanned" and stop). Loop: read current
+  // count, scroll the LAST card into view to force the next batch, wait,
+  // re-read. Stop when count stops growing.
+  await _ensureAllJobListCardsLoaded();
+
   // Single pass: extract once, process each card in order. Avoids re-extraction races
   // caused by LinkedIn's virtualised list + post-click "Viewed" badges that subtly change
   // the card's text fingerprint between passes.
-  const cards = extractJobListCards();
+  let cards = extractJobListCards();
+
+  // Iteration 26: when a company-jobs scrape is active, /jobs/search/?f_C=<id>
+  // shows N company cards followed by "Top job picks for you" recommendations
+  // (jobs from OTHER companies). Without this filter, the deep scan happily
+  // walks the recommendations too — polluting savedJobs with non-target-
+  // company jobs. Match against BOTH the URL slug (canonical) AND the company
+  // name (user-visible) — normalized to lowercase a-z0-9 — so we tolerate
+  // "DealHub.ai" vs "dealhub-ai" vs "dealhubai" variations.
+  if (_activeCompanyJobsScrapeFilter) {
+    const filter = _activeCompanyJobsScrapeFilter;
+    const before = cards.length;
+    // Log first 3 cards' company info so we can debug if filter rejects all.
+    const sample = cards.slice(0, 3).map(c => ({
+      title: c.title, company: c.company, companyLink: c.companyLink
+    }));
+    console.log('[LJM] deep-scan · filter keys=' + JSON.stringify(filter.normalizedKeys) +
+      ' · first 3 cards: ' + JSON.stringify(sample));
+    cards = cards.filter(c => _cardMatchesCompanyFilter(c, filter));
+    console.log('[LJM] deep-scan · company filter active (' + filter.name + ') · kept ' +
+      cards.length + ' / ' + before + ' cards');
+  }
+
   let previousDesc = (extractJob().description || '').slice(0, 120);
 
   console.log('[LJM] deep-scan starting on', cards.length, 'cards (single pass)');
@@ -7686,6 +8281,11 @@ function analyze() {
     runTheWorkerScrape();
     return;
   }
+  // ⭐ Selected-companies tab (Iteration 26) — if a `pendingCompanyJobsScrape`
+  // intent is active, the state machine runs on every tick. It drives the tab
+  // through /company/<slug>/jobs/ → each /jobs/view/<id>/. We still let the
+  // rest of analyze() run normally so extractJob()/handleJob() saves each job.
+  runCompanyJobsScrape();
   // Always check for messaging activity — covers /messaging/ inbox AND the floating overlay on any page
   analyzeMessaging();
   // Always check for connection-acceptance notifications — covers /notifications/ AND the dropdown popup

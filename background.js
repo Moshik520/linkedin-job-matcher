@@ -56,6 +56,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'SCAN_SELECTED_COMPANY') {
+    scanSelectedCompany(msg.slug)
+      .then(result => sendResponse(result))
+      .catch(err => {
+        console.warn('[LJM bg] company-jobs scrape failed:', err);
+        sendResponse({ ok: false, error: String(err && err.message || err) });
+      });
+    return true;
+  }
+
   if (msg.type === 'IMPORT_CONTACT_FROM_PROFILE') {
     importContactFromProfileUrl(msg.company, msg.profileUrl)
       .then(result => sendResponse(result))
@@ -309,6 +319,108 @@ async function scrapeInterviewQuestions({ jobId, company, roleHint }) {
   return promise;
 }
 
+// ============================================================
+// ⭐ חברות נבחרות — Iteration 26
+// Walk one selected-company's /jobs/ page in a background tab, then visit
+// each unseen job via /jobs/view/<id>/ so the existing content.js analyze()
+// + handleJob() pipeline saves + AI-evaluates them. The result piggybacks
+// on the existing savedJobs flow; we just record discoveredJobIds + status
+// on the selectedCompanies entry.
+// ============================================================
+const COMPANY_JOBS_SCRAPE_TIMEOUT_MS = 60_000 * 18; // 18 min — up to 5 pages × ~3 min
+// Single-flight per slug so two concurrent scans of the SAME company don't
+// trample each other's intent. Different slugs are NOT serialized — the user
+// can fire-and-forget several scans (but in practice the popup disables the
+// button so it's rare).
+const _companyScanInFlightBySlug = new Map();
+async function scanSelectedCompany(slug) {
+  if (!slug) return { ok: false, error: 'missing-slug' };
+  if (_companyScanInFlightBySlug.has(slug)) {
+    console.log('[LJM bg] company-jobs scrape for', slug, 'already in flight — piggybacking');
+    return _companyScanInFlightBySlug.get(slug);
+  }
+  const promise = (async () => {
+    const startTs = Date.now();
+    let tabId = null;
+    let scrapeOk = false;
+    let scrapeError = null;
+    let discoveredJobIds = [];
+    try {
+      await chromeStorageSet({
+        companyJobsScrapeResult: null,
+        pendingCompanyJobsScrape: { slug, ts: startTs }
+      });
+      console.log('[LJM bg] opening /company/' + slug + '/jobs/ for company-jobs scrape');
+      const { debugKeepRefreshTabOpen = false } = await chromeStorageGet({ debugKeepRefreshTabOpen: false });
+      const tab = await chromeTabsCreate({
+        url: `https://www.linkedin.com/company/${slug}/jobs/`,
+        active: !!debugKeepRefreshTabOpen
+      });
+      if (!tab || !tab.id) throw new Error('failed to open company-jobs tab');
+      tabId = tab.id;
+
+      // Poll storage for the result. content.js's runCompanyJobsScrape will
+      // navigate the tab through each /jobs/view/<id>/ then write the final
+      // result. Generous timeout because each job needs ~8-12s of analyze().
+      let result = null;
+      while (Date.now() - startTs < COMPANY_JOBS_SCRAPE_TIMEOUT_MS) {
+        const d = await chromeStorageGet({ companyJobsScrapeResult: null });
+        if (d.companyJobsScrapeResult &&
+            d.companyJobsScrapeResult.slug === slug &&
+            d.companyJobsScrapeResult.ts >= startTs) {
+          result = d.companyJobsScrapeResult;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 1000));
+      }
+
+      if (!result) {
+        scrapeError = 'scrape-timeout';
+      } else if (!result.ok) {
+        scrapeError = result.error || 'scrape-failed';
+      } else {
+        scrapeOk = true;
+        discoveredJobIds = Array.isArray(result.discoveredJobIds) ? result.discoveredJobIds : [];
+      }
+    } finally {
+      // Always close the tab and clear the intent, even on error.
+      if (tabId != null) {
+        await maybeCloseScanTab(tabId, 'company-jobs-scrape');
+      }
+      await chromeStorageSet({
+        pendingCompanyJobsScrape: null,
+        companyJobsScrapeResult: null
+      });
+      // Update the selectedCompanies entry with the final state. Read fresh
+      // (the popup may have mutated it during the scan).
+      const { selectedCompanies = [] } = await chromeStorageGet({ selectedCompanies: [] });
+      const arr = Array.isArray(selectedCompanies) ? selectedCompanies : [];
+      const idx = arr.findIndex(c => c.slug === slug);
+      if (idx >= 0) {
+        const prevIds = Array.isArray(arr[idx].discoveredJobIds) ? arr[idx].discoveredJobIds : [];
+        const merged = scrapeOk
+          ? Array.from(new Set([...prevIds, ...discoveredJobIds]))
+          : prevIds;
+        arr[idx].lastScannedAt = new Date().toISOString();
+        arr[idx].lastScanStatus = scrapeOk ? 'success' : 'error';
+        arr[idx].lastScanError = scrapeOk ? null : (scrapeError || 'unknown');
+        arr[idx].lastScanCount = scrapeOk ? discoveredJobIds.length : 0;
+        arr[idx].discoveredJobIds = merged;
+        await chromeStorageSet({ selectedCompanies: arr });
+        console.log('[LJM bg] company-jobs scrape for', slug, 'done · status=' +
+          (scrapeOk ? 'success' : 'error') + ' · newCount=' + discoveredJobIds.length +
+          ' · totalDiscovered=' + merged.length);
+      }
+      _companyScanInFlightBySlug.delete(slug);
+    }
+    return scrapeOk
+      ? { ok: true, count: discoveredJobIds.length, discoveredJobIds }
+      : { ok: false, error: scrapeError };
+  })();
+  _companyScanInFlightBySlug.set(slug, promise);
+  return promise;
+}
+
 async function refreshAllContacts() {
   if (_refreshInFlight) {
     console.log('[LJM bg] refresh already in flight — piggybacking');
@@ -505,8 +617,12 @@ async function verifyPendingConnectionsInTab(tabId) {
 // surprising users: they'd enable it once to debug theworker, then forget,
 // and every subsequent 🔔 refresh would leave a connections tab around.)
 async function maybeCloseScanTab(tabId, label) {
-  const isTheWorker = label === 'theworker-scrape';
-  const { debugKeepRefreshTabOpen = false } = isTheWorker
+  // The debug-keep-tab flag applies to scrapes the user typically needs to
+  // observe in DevTools / on-screen overlays — theworker (login-gated, no
+  // DevTools) and now also the per-company jobs scrape (Iteration 26: the
+  // scrape navigates through many job pages and may need debugging).
+  const respectsDebugFlag = label === 'theworker-scrape' || label === 'company-jobs-scrape';
+  const { debugKeepRefreshTabOpen = false } = respectsDebugFlag
     ? await chromeStorageGet({ debugKeepRefreshTabOpen: false })
     : { debugKeepRefreshTabOpen: false };
   if (debugKeepRefreshTabOpen) {

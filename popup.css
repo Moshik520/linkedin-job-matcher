@@ -455,6 +455,224 @@ button.row-unpark {
   color: #047857;
 }
 button.row-unpark:hover { background: #d1fae5; }
+
+/* ============================================================
+   ⭐ חברות נבחרות tab — Iteration 26
+   Per-company card with "scan now" + collapsible discovered-jobs rollup.
+   Single-column layout: each <tr> renders one company card via <td>.
+   ============================================================ */
+tr.sc-form-row > td,
+tr.sc-card-row > td {
+  padding: 8px 6px;
+  border-bottom: 1px solid #eee;
+}
+.sc-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 4px;
+  background: #fffbeb;
+  border: 1px dashed #f59e0b;
+  border-radius: 6px;
+}
+.sc-form input[type="text"] {
+  padding: 6px 10px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  font-size: 12px;
+  direction: ltr;
+  font-family: inherit;
+  flex: 1;
+  min-width: 200px;
+}
+.sc-form input[type="text"]:focus {
+  outline: none;
+  border-color: #f59e0b;
+}
+.sc-form #sc-name-input {
+  direction: rtl;
+  flex: 0 1 160px;
+  min-width: 120px;
+}
+.sc-form #sc-add-btn {
+  background: #f59e0b;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+}
+.sc-form #sc-add-btn:hover { background: #d97706; }
+.sc-add-status {
+  font-size: 11px;
+  font-weight: 600;
+  flex: 1 0 100%;
+  margin-top: 2px;
+  min-height: 14px;
+}
+
+.sc-card {
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-right: 4px solid #f59e0b;
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sc-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sc-card-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.sc-company-link {
+  font-size: 14px;
+  font-weight: 700;
+  color: #0a66c2;
+  text-decoration: none;
+}
+.sc-company-link:hover { text-decoration: underline; }
+.sc-company-jobs-link {
+  font-size: 11px;
+  color: #6b7280;
+  text-decoration: none;
+}
+.sc-company-jobs-link:hover { color: #0a66c2; text-decoration: underline; }
+
+.sc-card-actions {
+  display: flex;
+  gap: 4px;
+}
+button.sc-scan-btn {
+  background: #f59e0b;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+}
+button.sc-scan-btn:hover:not(:disabled) { background: #d97706; }
+button.sc-scan-btn:disabled {
+  background: #d1d5db;
+  cursor: wait;
+}
+button.sc-remove-btn {
+  background: transparent;
+  border: 1px solid #b91c1c;
+  color: #b91c1c;
+  border-radius: 4px;
+  padding: 3px 7px;
+  font-size: 13px;
+  cursor: pointer;
+  font-family: inherit;
+}
+button.sc-remove-btn:hover { background: #fee2e2; }
+
+.sc-card-meta {
+  font-size: 11px;
+  color: #6b7280;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.sc-error {
+  font-size: 11px;
+  color: #b91c1c;
+  background: #fee2e2;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+.sc-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sc-pill-idle    { background: #e5e7eb; color: #4b5563; }
+.sc-pill-scanning{
+  background: #dbeafe;
+  color: #1e40af;
+  animation: scPulse 1.2s ease-in-out infinite;
+}
+.sc-pill-success { background: #d1fae5; color: #047857; }
+.sc-pill-error   { background: #fee2e2; color: #b91c1c; }
+@keyframes scPulse {
+  0%,100% { opacity: 1; }
+  50%     { opacity: 0.55; }
+}
+
+button.sc-expand-btn {
+  background: transparent;
+  border: none;
+  color: #6b7280;
+  cursor: pointer;
+  font-size: 12px;
+  font-family: inherit;
+  padding: 4px 0;
+  text-align: right;
+  align-self: flex-start;
+}
+button.sc-expand-btn:hover { color: #0a66c2; }
+
+ul.sc-jobs-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 280px;
+  overflow-y: auto;
+  background: white;
+  border: 1px solid #e5e7eb;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+li.sc-job-row {
+  font-size: 12px;
+  padding: 3px 4px;
+  border-bottom: 1px dashed #f3f4f6;
+}
+li.sc-job-row:last-child { border-bottom: none; }
+li.sc-job-match  { color: #047857; }
+li.sc-job-maybe  { color: #b45309; }
+li.sc-job-reject { color: #6b7280; text-decoration: line-through; opacity: 0.7; }
+li.sc-job-missing { color: #9ca3af; font-style: italic; }
+.sc-job-title {
+  color: inherit;
+  text-decoration: none;
+}
+.sc-job-title:hover { text-decoration: underline; }
+
+.sc-jobs-empty {
+  font-size: 12px;
+  color: #6b7280;
+  font-style: italic;
+  padding: 6px;
+  background: white;
+  border: 1px dashed #e5e7eb;
+  border-radius: 4px;
+}
+
 #jobs-thead th:nth-child(2) {
   /* Match the narrow cell so the header doesn't fight the column for width. */
   width: 1%;

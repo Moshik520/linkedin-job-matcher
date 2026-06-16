@@ -21,6 +21,9 @@ const expandedMessageHistories = new Set(); // "<company>::<index>" keys whose m
 // disappears mid-flow. We persist this across re-renders by re-injecting
 // the panel after each render.
 const expandedDraftPanels = new Set();
+// Selected-companies tab (Iteration 26): keep track of which company cards
+// have their "discovered jobs" rollup open. Keyed by slug.
+const expandedSelectedCompanies = new Set();
 // Per-job auto-connect count chosen by the user (in-memory only — survives
 // re-renders inside the same popup session but resets to 1 when the popup
 // is reopened). Without this, the `<select>` resets on every render because
@@ -1364,8 +1367,8 @@ function activeStatusLabels(status) {
 function loadAll() {
   chrome.storage.local.get({
     savedJobs: [], companyContacts: {}, blockedJobIds: [],
-    rejectedJobsCache: [], notifications: []
-  }, ({ savedJobs, companyContacts, blockedJobIds, rejectedJobsCache, notifications }) => {
+    rejectedJobsCache: [], notifications: [], selectedCompanies: []
+  }, ({ savedJobs, companyContacts, blockedJobIds, rejectedJobsCache, notifications, selectedCompanies }) => {
     const deduped = dedupSavedJobs(savedJobs);
     const backfilledCompanies = backfillCompanies(deduped.jobs);
     const notifs = Array.isArray(notifications) ? notifications : [];
@@ -1388,11 +1391,14 @@ function loadAll() {
       const rejCount = document.getElementById('tab-rejected-count');
       const submitCount = document.getElementById('tab-submitted-count');
       const parkedCount = document.getElementById('tab-parked-count');
+      const selCompCount = document.getElementById('tab-selected-companies-count');
       const notifCount = document.getElementById('tab-notifications-count');
+      const selectedCompaniesArr = Array.isArray(selectedCompanies) ? selectedCompanies : [];
       if (matchCount) matchCount.textContent = String(matchedJobs.length);
       if (rejCount) rejCount.textContent = String((rejectedJobsCache || []).length);
       if (submitCount) submitCount.textContent = String(submittedJobs.length);
       if (parkedCount) parkedCount.textContent = String(parkedJobs.length);
+      if (selCompCount) selCompCount.textContent = String(selectedCompaniesArr.length);
       if (notifCount) {
         notifCount.textContent = String(unseenCount);
         notifCount.classList.toggle('has-unseen', unseenCount > 0);
@@ -1407,6 +1413,8 @@ function loadAll() {
         render(submittedJobs, companyContacts, blockedJobIds, { mode: 'submitted', submittedByMap });
       } else if (currentTab === 'parked') {
         render(parkedJobs, companyContacts, blockedJobIds, { mode: 'parked' });
+      } else if (currentTab === 'selected-companies') {
+        renderSelectedCompanies(selectedCompaniesArr, deduped.jobs, rejectedJobsCache || []);
       } else {
         render(matchedJobs, companyContacts, blockedJobIds, { mode: 'matched' });
       }
@@ -1547,6 +1555,292 @@ async function reEvaluateRejectedJob(key) {
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '🤖🔄'; }
   }
+}
+
+// ============================================================
+// ⭐ חברות נבחרות — Iteration 26
+// Manual watchlist of LinkedIn companies. The user pastes a company URL,
+// the slug is extracted, and a "🔄 סרוק עכשיו" button per card triggers a
+// background-tab scan that walks /company/<slug>/jobs/ → iterates each
+// /jobs/view/<id>/. The existing analyze() → handleJob() pipeline saves
+// each job; this card just keeps a per-company list of discovered jobIds.
+// ============================================================
+
+// Extract a canonical lowercase slug from any LinkedIn company URL.
+// Accepts: /company/wix, /company/wix/, /company/wix/jobs/, /company/wix/about?foo,
+// querystrings, fragments. Returns '' if nothing matches.
+function _extractCompanySlug(rawUrl) {
+  if (!rawUrl) return '';
+  const m = String(rawUrl).match(/\/company\/([^/?#]+)/i);
+  if (!m) return '';
+  return m[1].toLowerCase().replace(/\/$/, '');
+}
+
+function _canonicalCompanyUrl(slug) {
+  return `https://www.linkedin.com/company/${slug}/`;
+}
+
+function _canonicalCompanyJobsUrl(slug) {
+  return `https://www.linkedin.com/company/${slug}/jobs/`;
+}
+
+function _formatRelativeTime(iso) {
+  if (!iso) return 'אף פעם';
+  const t = new Date(iso).getTime();
+  if (!t || isNaN(t)) return 'אף פעם';
+  const diff = Date.now() - t;
+  if (diff < 0) return 'עכשיו';
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return 'עכשיו';
+  if (min < 60) return `לפני ${min} דק׳`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `לפני ${hr} שע׳`;
+  const days = Math.floor(hr / 24);
+  if (days < 30) return `לפני ${days} ימים`;
+  const months = Math.floor(days / 30);
+  return `לפני ${months} חודשים`;
+}
+
+function _statusPillHtml(status, count) {
+  if (status === 'scanning') {
+    return '<span class="sc-pill sc-pill-scanning">🔄 סורק...</span>';
+  }
+  if (status === 'error') {
+    return '<span class="sc-pill sc-pill-error">⚠ שגיאה</span>';
+  }
+  if (status === 'success') {
+    return `<span class="sc-pill sc-pill-success">✓ נסרק (${count != null ? count : '?'} חדשות)</span>`;
+  }
+  return '<span class="sc-pill sc-pill-idle">⏳ מוכן לסריקה</span>';
+}
+
+function renderSelectedCompanies(selectedCompanies, allSavedJobs, rejectedJobsCache) {
+  tbody.innerHTML = '';
+  counter.textContent = `סה"כ ${selectedCompanies.length} חברות במעקב`;
+
+  // Top row: add-form
+  const formTr = document.createElement('tr');
+  formTr.className = 'sc-form-row';
+  formTr.innerHTML = `
+    <td>
+      <div class="sc-form">
+        <input id="sc-url-input" type="text" placeholder="הדבק קישור לעמוד חברה ב-LinkedIn (לדוגמה: https://www.linkedin.com/company/wix/)" autocomplete="off">
+        <input id="sc-name-input" type="text" placeholder="שם תצוגה (אופציונלי)" autocomplete="off">
+        <button id="sc-add-btn" type="button">➕ הוסף חברה</button>
+        <span id="sc-add-status" class="sc-add-status"></span>
+      </div>
+    </td>
+  `;
+  tbody.appendChild(formTr);
+
+  emptyState.hidden = selectedCompanies.length > 0;
+  if (emptyState && selectedCompanies.length === 0) {
+    emptyState.textContent = 'אין חברות במעקב עדיין. הדבק קישור לעמוד חברה ב-LinkedIn והוסף אותה לרשימה.';
+  }
+
+  // Build a fast lookup by jobId across savedJobs + rejectedJobsCache so each
+  // company card can render its discoveredJobIds as titled rows with verdicts.
+  const savedById = new Map();
+  for (const j of allSavedJobs || []) savedById.set(String(j.id), { kind: 'saved', job: j });
+  for (const r of rejectedJobsCache || []) {
+    const rid = String(r.jobId || '');
+    if (rid && !savedById.has(rid)) savedById.set(rid, { kind: 'rejected', job: r });
+  }
+
+  // Sort companies: scanning first, then most-recently-scanned, then alpha.
+  const sorted = [...selectedCompanies].sort((a, b) => {
+    if (a.lastScanStatus === 'scanning' && b.lastScanStatus !== 'scanning') return -1;
+    if (b.lastScanStatus === 'scanning' && a.lastScanStatus !== 'scanning') return 1;
+    const at = a.lastScannedAt ? new Date(a.lastScannedAt).getTime() : 0;
+    const bt = b.lastScannedAt ? new Date(b.lastScannedAt).getTime() : 0;
+    if (at !== bt) return bt - at;
+    return (a.name || a.slug).localeCompare(b.name || b.slug, 'he');
+  });
+
+  for (const c of sorted) {
+    const tr = document.createElement('tr');
+    tr.className = 'sc-card-row';
+    const slug = escapeHtml(c.slug || '');
+    const name = escapeHtml(c.name || c.slug || '');
+    const url = escapeHtml(c.url || _canonicalCompanyUrl(c.slug));
+    const jobsUrl = escapeHtml(c.jobsUrl || _canonicalCompanyJobsUrl(c.slug));
+    const added = _formatRelativeTime(c.addedAt);
+    const scanned = _formatRelativeTime(c.lastScannedAt);
+    const pill = _statusPillHtml(c.lastScanStatus || 'idle', c.lastScanCount);
+    const errMsg = (c.lastScanStatus === 'error' && c.lastScanError)
+      ? `<div class="sc-error">${escapeHtml(c.lastScanError)}</div>` : '';
+    const discoveredCount = Array.isArray(c.discoveredJobIds) ? c.discoveredJobIds.length : 0;
+    const isExpanded = expandedSelectedCompanies.has(c.slug);
+
+    let jobsListHtml = '';
+    if (isExpanded && discoveredCount > 0) {
+      const rows = c.discoveredJobIds.map(id => {
+        const entry = savedById.get(String(id));
+        if (!entry) {
+          return `<li class="sc-job-row sc-job-missing">⊘ <span class="sc-job-title">משרה ${escapeHtml(String(id))} (נמחקה)</span></li>`;
+        }
+        const job = entry.job;
+        const verdict = entry.kind === 'rejected' ? 'rejected' : (job.verdict || 'maybe');
+        const icon = verdict === 'match' ? '✓' : verdict === 'maybe' ? '⚠' : '✗';
+        const cls = verdict === 'match' ? 'match' : verdict === 'maybe' ? 'maybe' : 'reject';
+        const title = escapeHtml(job.title || '—');
+        const jobLink = job.link || (id && /^\d+$/.test(String(id))
+          ? `https://www.linkedin.com/jobs/view/${escapeHtml(String(id))}/`
+          : '');
+        const titleHtml = jobLink
+          ? `<a class="sc-job-title" href="${escapeHtml(jobLink)}" target="_blank">${title}</a>`
+          : `<span class="sc-job-title">${title}</span>`;
+        return `<li class="sc-job-row sc-job-${cls}">${icon} ${titleHtml}</li>`;
+      }).join('');
+      jobsListHtml = `<ul class="sc-jobs-list">${rows}</ul>`;
+    } else if (isExpanded && discoveredCount === 0) {
+      jobsListHtml = '<div class="sc-jobs-empty">עדיין לא נסרקו משרות מהחברה הזו. לחץ "🔄 סרוק עכשיו".</div>';
+    }
+
+    const scanDisabled = (c.lastScanStatus === 'scanning') ? 'disabled' : '';
+    const expandToggleLabel = isExpanded
+      ? `▴ הסתר משרות (${discoveredCount})`
+      : `▾ הצג משרות שנמצאו (${discoveredCount})`;
+
+    tr.innerHTML = `
+      <td class="sc-card-cell">
+        <div class="sc-card">
+          <div class="sc-card-header">
+            <div class="sc-card-title">
+              <a href="${url}" target="_blank" class="sc-company-link">🏢 ${name}</a>
+              <a href="${jobsUrl}" target="_blank" class="sc-company-jobs-link" title="פתח את עמוד המשרות של החברה">↗ משרות</a>
+            </div>
+            <div class="sc-card-actions">
+              <button class="sc-scan-btn" data-slug="${slug}" ${scanDisabled}>🔄 סרוק עכשיו</button>
+              <button class="sc-remove-btn" data-slug="${slug}" title="הסר את החברה מהרשימה">🗑</button>
+            </div>
+          </div>
+          <div class="sc-card-meta">
+            <span>נוסף: ${added}</span>
+            <span>·</span>
+            <span>נסרק לאחרונה: ${scanned}</span>
+            <span>·</span>
+            ${pill}
+          </div>
+          ${errMsg}
+          <button class="sc-expand-btn" data-slug="${slug}" type="button">${expandToggleLabel}</button>
+          ${jobsListHtml}
+        </div>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+// Normalize a pasted URL and append a new entry to selectedCompanies in
+// chrome.storage.local. Refuses bad URLs (no /company/<slug>/) and dedupes
+// by slug — re-adding an existing company is a no-op (just resets the
+// "lastScanStatus" if it's still stuck on "scanning").
+function addSelectedCompany(rawUrl, displayName) {
+  const slug = _extractCompanySlug(rawUrl);
+  const statusEl = document.getElementById('sc-add-status');
+  const setStatus = (msg, isError) => {
+    if (!statusEl) return;
+    statusEl.textContent = msg || '';
+    statusEl.style.color = isError ? '#c0392b' : '#1f9d55';
+    if (msg) setTimeout(() => { statusEl.textContent = ''; }, 4000);
+  };
+  if (!slug) {
+    setStatus('⚠ לא ניתן לזהות חברה ב-LinkedIn מהקישור', true);
+    return;
+  }
+  chrome.storage.local.get({ selectedCompanies: [] }, ({ selectedCompanies }) => {
+    const arr = Array.isArray(selectedCompanies) ? selectedCompanies : [];
+    const existing = arr.find(c => c.slug === slug);
+    if (existing) {
+      // Re-pasted an existing one: clear any stuck "scanning" state, update
+      // name if user provided one. Don't reset discoveredJobIds.
+      if (displayName) existing.name = displayName.trim();
+      if (existing.lastScanStatus === 'scanning') {
+        existing.lastScanStatus = 'idle';
+        existing.lastScanError = null;
+      }
+      chrome.storage.local.set({ selectedCompanies: arr }, () => {
+        setStatus(`✓ ${existing.name || existing.slug} כבר ברשימה — עודכן.`);
+        loadAll();
+      });
+      return;
+    }
+    const now = new Date().toISOString();
+    arr.push({
+      slug,
+      name: (displayName || '').trim() || slug,
+      url: _canonicalCompanyUrl(slug),
+      jobsUrl: _canonicalCompanyJobsUrl(slug),
+      addedAt: now,
+      lastScannedAt: null,
+      lastScanStatus: 'idle',
+      lastScanError: null,
+      lastScanCount: 0,
+      discoveredJobIds: []
+    });
+    chrome.storage.local.set({ selectedCompanies: arr }, () => {
+      setStatus(`✓ ${displayName || slug} נוספה.`);
+      const urlInput = document.getElementById('sc-url-input');
+      const nameInput = document.getElementById('sc-name-input');
+      if (urlInput) urlInput.value = '';
+      if (nameInput) nameInput.value = '';
+      loadAll();
+    });
+  });
+}
+
+function removeSelectedCompany(slug) {
+  if (!slug) return;
+  chrome.storage.local.get({ selectedCompanies: [] }, ({ selectedCompanies }) => {
+    const arr = Array.isArray(selectedCompanies) ? selectedCompanies : [];
+    const target = arr.find(c => c.slug === slug);
+    if (!target) return;
+    if (!confirm(`להסיר את "${target.name || target.slug}" מהרשימה? המשרות שכבר נסרקו יישארו שמורות.`)) return;
+    const filtered = arr.filter(c => c.slug !== slug);
+    chrome.storage.local.set({ selectedCompanies: filtered }, () => {
+      expandedSelectedCompanies.delete(slug);
+      loadAll();
+    });
+  });
+}
+
+function scanSelectedCompany(slug, btn) {
+  if (!slug) return;
+  // Optimistic UI: flip the pill to "scanning" immediately. The background
+  // worker will overwrite it on completion (success or error).
+  chrome.storage.local.get({ selectedCompanies: [] }, ({ selectedCompanies }) => {
+    const arr = Array.isArray(selectedCompanies) ? selectedCompanies : [];
+    const idx = arr.findIndex(c => c.slug === slug);
+    if (idx < 0) return;
+    arr[idx].lastScanStatus = 'scanning';
+    arr[idx].lastScanError = null;
+    chrome.storage.local.set({ selectedCompanies: arr }, () => {
+      loadAll();
+      chrome.runtime.sendMessage({ type: 'SCAN_SELECTED_COMPANY', slug }, (resp) => {
+        // Background side will have updated storage with the final state.
+        // We just trigger one more re-render in case the popup was open
+        // when the result landed (storage onChanged covers most cases but
+        // this is belt-and-braces).
+        loadAll();
+        if (chrome.runtime.lastError) {
+          console.warn('[LJM popup] SCAN_SELECTED_COMPANY failed', chrome.runtime.lastError.message);
+        } else if (resp && !resp.ok) {
+          console.warn('[LJM popup] scan returned error', resp.error);
+        }
+      });
+    });
+  });
+}
+
+function toggleSelectedCompanyExpand(slug) {
+  if (!slug) return;
+  if (expandedSelectedCompanies.has(slug)) {
+    expandedSelectedCompanies.delete(slug);
+  } else {
+    expandedSelectedCompanies.add(slug);
+  }
+  loadAll();
 }
 
 function renderNotifications(notifications) {
@@ -3094,6 +3388,40 @@ tbody.addEventListener('click', (e) => {
     if (cell) startCompanyEdit(t.dataset.id, cell);
     return;
   }
+  // ⭐ Selected-companies tab (Iteration 26)
+  if (t.matches('#sc-add-btn')) {
+    const urlInput = document.getElementById('sc-url-input');
+    const nameInput = document.getElementById('sc-name-input');
+    const url = urlInput ? urlInput.value.trim() : '';
+    const name = nameInput ? nameInput.value.trim() : '';
+    addSelectedCompany(url, name);
+    return;
+  }
+  if (t.matches('.sc-scan-btn')) {
+    scanSelectedCompany(t.dataset.slug, t);
+    return;
+  }
+  if (t.matches('.sc-remove-btn')) {
+    removeSelectedCompany(t.dataset.slug);
+    return;
+  }
+  if (t.matches('.sc-expand-btn')) {
+    toggleSelectedCompanyExpand(t.dataset.slug);
+    return;
+  }
+});
+
+// Enter key in the sc-url-input adds the company.
+tbody.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  if (e.target && (e.target.id === 'sc-url-input' || e.target.id === 'sc-name-input')) {
+    e.preventDefault();
+    const urlInput = document.getElementById('sc-url-input');
+    const nameInput = document.getElementById('sc-name-input');
+    const url = urlInput ? urlInput.value.trim() : '';
+    const name = nameInput ? nameInput.value.trim() : '';
+    addSelectedCompany(url, name);
+  }
 });
 
 // Persist the auto-connect count selection in memory so it survives the
@@ -3300,7 +3628,8 @@ if (refreshNotifBtn) refreshNotifBtn.addEventListener('click', async () => {
 
 chrome.storage.onChanged.addListener(changes => {
   if (changes.savedJobs || changes.companyContacts || changes.blockedJobIds ||
-      changes.rejectedJobsCache || changes.notifications) loadAll();
+      changes.rejectedJobsCache || changes.notifications ||
+      changes.selectedCompanies) loadAll();
   // CV uploads/deletes are scoped to the per-job row; no need to rebuild the
   // whole table — just refresh the CV cells in place.
   if (changes.jobCvs) _renderJobCvRows();
